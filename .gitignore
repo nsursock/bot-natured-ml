@@ -109,3 +109,4 @@ Thumbs.db
 # Project-specific
 # Benchmark run logs (auto-generated timestamped dirs)
 logs/
+audit.md
