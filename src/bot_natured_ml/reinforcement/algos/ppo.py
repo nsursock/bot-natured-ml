@@ -12,6 +12,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 from dataclasses import replace
+from functools import partial
 
 from ..common import (
     EarlyStopper,
@@ -214,6 +215,21 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
     optimizer = optim.Adam(learning_rate=config.learning_rate)
 
     loss_and_grad_fn = nn.value_and_grad(model, ppo_loss)
+    if config.compile_updates:
+        _state = [model.state, optimizer.state]
+
+        @partial(mx.compile, inputs=_state, outputs=_state)
+        def _compiled_step(obs, actions, old_log_probs, returns, advantages,
+                           clip_eps, ent_coef):
+            loss, grads = loss_and_grad_fn(
+                model, obs, actions, old_log_probs, returns, advantages,
+                clip_eps, ent_coef,
+            )
+            actor_norm = sub_grad_norm(grads, "actor")
+            critic_norm = sub_grad_norm(grads, "critic")
+            clipped_grads, _ = clip_grad_norm(grads, config.max_grad_norm)
+            optimizer.update(model, clipped_grads)
+            return loss, actor_norm, critic_norm
     fps = FPSTracker()
     logger = MetricsLogger(config.log_path)
     stopper = EarlyStopper(
@@ -299,25 +315,35 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
         actor_grad_norm = 0.0
         critic_grad_norm = 0.0
         for sgd_epoch in range(config.sgd_epochs):
-            loss, grads = loss_and_grad_fn(
-                model, obs_tensor, act_tensor, logp_tensor, returns, advantages,
-                config.clip_eps, config.ent_coef,
-            )
-            # Capture pre-clip grad norms from the first SGD pass — these are
-            # the gradients w.r.t. the model that generated the rollout, before
-            # any in-epoch update. Recomputing after the update (as before)
-            # measured a different loss surface on updated weights.
-            # NOTE: only the first sub-epoch's gradient is logged. Sub-epochs
-            # 2..N update the model further and their gradients are not
-            # represented in actor_grad_norm/critic_grad_norm. This is a
-            # deliberate choice: the first gradient is the one that
-            # corresponds to the rollout-generating policy.
-            if sgd_epoch == 0:
-                actor_grad_norm = float(sub_grad_norm(grads, "actor").item())
-                critic_grad_norm = float(sub_grad_norm(grads, "critic").item())
-            grads, _ = clip_grad_norm(grads, config.max_grad_norm)
-            optimizer.update(model, grads)
-            mx.eval(model.parameters(), optimizer.state)
+            if config.compile_updates:
+                loss, a_norm, c_norm = _compiled_step(
+                    obs_tensor, act_tensor, logp_tensor, returns, advantages,
+                    config.clip_eps, config.ent_coef,
+                )
+                mx.eval(loss, a_norm, c_norm, _state)
+                if sgd_epoch == 0:
+                    actor_grad_norm = float(a_norm.item())
+                    critic_grad_norm = float(c_norm.item())
+            else:
+                loss, grads = loss_and_grad_fn(
+                    model, obs_tensor, act_tensor, logp_tensor, returns, advantages,
+                    config.clip_eps, config.ent_coef,
+                )
+                # Capture pre-clip grad norms from the first SGD pass — these are
+                # the gradients w.r.t. the model that generated the rollout, before
+                # any in-epoch update. Recomputing after the update (as before)
+                # measured a different loss surface on updated weights.
+                # NOTE: only the first sub-epoch's gradient is logged. Sub-epochs
+                # 2..N update the model further and their gradients are not
+                # represented in actor_grad_norm/critic_grad_norm. This is a
+                # deliberate choice: the first gradient is the one that
+                # corresponds to the rollout-generating policy.
+                if sgd_epoch == 0:
+                    actor_grad_norm = float(sub_grad_norm(grads, "actor").item())
+                    critic_grad_norm = float(sub_grad_norm(grads, "critic").item())
+                grads, _ = clip_grad_norm(grads, config.max_grad_norm)
+                optimizer.update(model, grads)
+                mx.eval(model.parameters(), optimizer.state)
         fps.end("update", config.sgd_epochs)
 
         metrics["actor_grad_norm"] = actor_grad_norm
@@ -401,6 +427,21 @@ def train_ppo_vectorized(config: PPOConfig | None = None, **overrides) -> tuple[
     optimizer = optim.Adam(learning_rate=config.learning_rate)
 
     loss_and_grad_fn = nn.value_and_grad(model, ppo_loss)
+    if config.compile_updates:
+        _state = [model.state, optimizer.state]
+
+        @partial(mx.compile, inputs=_state, outputs=_state)
+        def _compiled_step(obs, actions, old_log_probs, returns, advantages,
+                           clip_eps, ent_coef):
+            loss, grads = loss_and_grad_fn(
+                model, obs, actions, old_log_probs, returns, advantages,
+                clip_eps, ent_coef,
+            )
+            actor_norm = sub_grad_norm(grads, "actor")
+            critic_norm = sub_grad_norm(grads, "critic")
+            clipped_grads, _ = clip_grad_norm(grads, config.max_grad_norm)
+            optimizer.update(model, clipped_grads)
+            return loss, actor_norm, critic_norm
     fps = FPSTracker()
     logger = MetricsLogger(config.log_path)
     stopper = EarlyStopper(
@@ -495,17 +536,27 @@ def train_ppo_vectorized(config: PPOConfig | None = None, **overrides) -> tuple[
         actor_grad_norm = 0.0
         critic_grad_norm = 0.0
         for sgd_epoch in range(config.sgd_epochs):
-            loss, grads = loss_and_grad_fn(
-                model, obs_flat, act_flat, logp_flat, returns_flat, adv_flat,
-                config.clip_eps, config.ent_coef,
-            )
-            # P0 #1: capture pre-clip grad norms from first SGD pass
-            if sgd_epoch == 0:
-                actor_grad_norm = float(sub_grad_norm(grads, "actor").item())
-                critic_grad_norm = float(sub_grad_norm(grads, "critic").item())
-            grads, _ = clip_grad_norm(grads, config.max_grad_norm)
-            optimizer.update(model, grads)
-            mx.eval(model.parameters(), optimizer.state)
+            if config.compile_updates:
+                loss, a_norm, c_norm = _compiled_step(
+                    obs_flat, act_flat, logp_flat, returns_flat, adv_flat,
+                    config.clip_eps, config.ent_coef,
+                )
+                mx.eval(loss, a_norm, c_norm, _state)
+                if sgd_epoch == 0:
+                    actor_grad_norm = float(a_norm.item())
+                    critic_grad_norm = float(c_norm.item())
+            else:
+                loss, grads = loss_and_grad_fn(
+                    model, obs_flat, act_flat, logp_flat, returns_flat, adv_flat,
+                    config.clip_eps, config.ent_coef,
+                )
+                # P0 #1: capture pre-clip grad norms from first SGD pass
+                if sgd_epoch == 0:
+                    actor_grad_norm = float(sub_grad_norm(grads, "actor").item())
+                    critic_grad_norm = float(sub_grad_norm(grads, "critic").item())
+                grads, _ = clip_grad_norm(grads, config.max_grad_norm)
+                optimizer.update(model, grads)
+                mx.eval(model.parameters(), optimizer.state)
         fps.end("update", config.sgd_epochs)
 
         metrics["actor_grad_norm"] = actor_grad_norm

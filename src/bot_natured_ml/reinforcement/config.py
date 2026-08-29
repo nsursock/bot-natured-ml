@@ -47,6 +47,9 @@ class PPOConfig:
     # LR schedule: "constant", "linear", or "cosine"
     lr_schedule: str = "constant"
 
+    # JIT compile loss/gradient functions for faster updates
+    compile_updates: bool = False
+
     # Gradient clipping (0 = no clipping)
     max_grad_norm: float = 0.5
 
@@ -88,6 +91,9 @@ class SACConfig:
     log_interval: int = 2000
     seed: Optional[int] = None
     n_envs: int = 1  # 1 = scalar env (backward compat); >1 = vectorized
+
+    # JIT compile loss/gradient functions for faster updates
+    compile_updates: bool = False
 
     # Learnable entropy temperature
     learnable_alpha: bool = True
@@ -136,6 +142,9 @@ class TD3Config:
     log_interval: int = 2000
     seed: Optional[int] = None
     n_envs: int = 1  # 1 = scalar env (backward compat); >1 = vectorized
+
+    # JIT compile loss/gradient functions for faster updates
+    compile_updates: bool = False
 
     # Gradient clipping (0 = no clipping)
     max_grad_norm_actor: float = 1.0

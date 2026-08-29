@@ -13,6 +13,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 from dataclasses import replace
+from functools import partial
 
 from ..common import (
     EarlyStopper,
@@ -178,6 +179,39 @@ def train_td3(config: TD3Config | None = None, **overrides) -> tuple:
     c_grad_fn = nn.value_and_grad(critic, td3_critic_loss)
     a_grad_fn = nn.value_and_grad(actor, td3_actor_loss)
 
+    if config.compile_updates:
+        _state = [actor.state, critic.state, target_actor.state, target_critic.state,
+                  actor_opt.state, critic_opt.state]
+
+        @partial(mx.compile, inputs=_state, outputs=_state)
+        def _compiled_critic_only(o, a, r, no, d):
+            c_loss, c_grads = c_grad_fn(
+                critic, target_critic, target_actor, o, a, r, no, d,
+                config.gamma, config.policy_noise, config.noise_clip, config.max_action,
+            )
+            c_norm = grad_norm(c_grads)
+            c_grads, _ = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+            critic_opt.update(critic, c_grads)
+            return c_loss, c_norm
+
+        @partial(mx.compile, inputs=_state, outputs=_state)
+        def _compiled_critic_actor(o, a, r, no, d):
+            c_loss, c_grads = c_grad_fn(
+                critic, target_critic, target_actor, o, a, r, no, d,
+                config.gamma, config.policy_noise, config.noise_clip, config.max_action,
+            )
+            c_norm = grad_norm(c_grads)
+            c_grads, _ = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+            critic_opt.update(critic, c_grads)
+
+            a_loss, a_grads = a_grad_fn(actor, critic, o)
+            a_norm = grad_norm(a_grads)
+            a_grads, _ = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+            actor_opt.update(actor, a_grads)
+            soft_update(target_critic, critic, tau=config.tau)
+            soft_update(target_actor, actor, tau=config.tau)
+            return c_loss, c_norm, a_norm
+
     fps = FPSTracker()
     logger = MetricsLogger(config.log_path)
     stopper = EarlyStopper(
@@ -221,26 +255,37 @@ def train_td3(config: TD3Config | None = None, **overrides) -> tuple:
             fps.begin("update")
             o, a, r, no, d = buffer.sample(config.batch_size)
 
-            # 1. Critic update
-            c_loss, c_grads = c_grad_fn(
-                critic, target_critic, target_actor, o, a, r, no, d,
-                config.gamma, config.policy_noise, config.noise_clip, config.max_action,
-            )
-            c_grads, c_pre_clip_norm = clip_grad_norm(c_grads, config.max_grad_norm_critic)
-            last_c_grad_norm = float(c_pre_clip_norm.item())
-            critic_opt.update(critic, c_grads)
+            if config.compile_updates:
+                do_actor = (step % config.policy_delay == 0)
+                if do_actor:
+                    c_loss, c_norm, a_norm = _compiled_critic_actor(o, a, r, no, d)
+                    mx.eval(c_loss, c_norm, a_norm, _state)
+                    last_a_grad_norm = float(a_norm.item())
+                else:
+                    c_loss, c_norm = _compiled_critic_only(o, a, r, no, d)
+                    mx.eval(c_loss, c_norm, _state)
+                last_c_grad_norm = float(c_norm.item())
+            else:
+                # 1. Critic update
+                c_loss, c_grads = c_grad_fn(
+                    critic, target_critic, target_actor, o, a, r, no, d,
+                    config.gamma, config.policy_noise, config.noise_clip, config.max_action,
+                )
+                c_grads, c_pre_clip_norm = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+                last_c_grad_norm = float(c_pre_clip_norm.item())
+                critic_opt.update(critic, c_grads)
 
-            # 2. Delayed actor + target update
-            if step % config.policy_delay == 0:
-                a_loss, a_grads = a_grad_fn(actor, critic, o)
-                a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
-                last_a_grad_norm = float(a_pre_clip_norm.item())
-                actor_opt.update(actor, a_grads)
+                # 2. Delayed actor + target update
+                if step % config.policy_delay == 0:
+                    a_loss, a_grads = a_grad_fn(actor, critic, o)
+                    a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+                    last_a_grad_norm = float(a_pre_clip_norm.item())
+                    actor_opt.update(actor, a_grads)
 
-                soft_update(target_critic, critic, tau=config.tau)
-                soft_update(target_actor, actor, tau=config.tau)
+                    soft_update(target_critic, critic, tau=config.tau)
+                    soft_update(target_actor, actor, tau=config.tau)
 
-            mx.eval(actor.parameters(), critic.parameters(), target_critic.parameters())
+                mx.eval(actor.parameters(), critic.parameters(), target_critic.parameters())
             fps.end("update", 1)
 
         # --- Logging ---
@@ -354,6 +399,39 @@ def train_td3_vectorized(config: TD3Config | None = None, **overrides) -> tuple:
     c_grad_fn = nn.value_and_grad(critic, td3_critic_loss)
     a_grad_fn = nn.value_and_grad(actor, td3_actor_loss)
 
+    if config.compile_updates:
+        _state = [actor.state, critic.state, target_actor.state, target_critic.state,
+                  actor_opt.state, critic_opt.state]
+
+        @partial(mx.compile, inputs=_state, outputs=_state)
+        def _compiled_critic_only(o, a, r, no, d):
+            c_loss, c_grads = c_grad_fn(
+                critic, target_critic, target_actor, o, a, r, no, d,
+                config.gamma, config.policy_noise, config.noise_clip, config.max_action,
+            )
+            c_norm = grad_norm(c_grads)
+            c_grads, _ = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+            critic_opt.update(critic, c_grads)
+            return c_loss, c_norm
+
+        @partial(mx.compile, inputs=_state, outputs=_state)
+        def _compiled_critic_actor(o, a, r, no, d):
+            c_loss, c_grads = c_grad_fn(
+                critic, target_critic, target_actor, o, a, r, no, d,
+                config.gamma, config.policy_noise, config.noise_clip, config.max_action,
+            )
+            c_norm = grad_norm(c_grads)
+            c_grads, _ = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+            critic_opt.update(critic, c_grads)
+
+            a_loss, a_grads = a_grad_fn(actor, critic, o)
+            a_norm = grad_norm(a_grads)
+            a_grads, _ = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+            actor_opt.update(actor, a_grads)
+            soft_update(target_critic, critic, tau=config.tau)
+            soft_update(target_actor, actor, tau=config.tau)
+            return c_loss, c_norm, a_norm
+
     fps = FPSTracker()
     logger = MetricsLogger(config.log_path)
     stopper = EarlyStopper(
@@ -404,26 +482,37 @@ def train_td3_vectorized(config: TD3Config | None = None, **overrides) -> tuple:
             for _ in range(n_envs):
                 o, a, r, no, d = buffer.sample(config.batch_size)
 
-                # 1. Critic update
-                c_loss, c_grads = c_grad_fn(
-                    critic, target_critic, target_actor, o, a, r, no, d,
-                    config.gamma, config.policy_noise, config.noise_clip, config.max_action,
-                )
-                c_grads, c_pre_clip_norm = clip_grad_norm(c_grads, config.max_grad_norm_critic)
-                last_c_grad_norm = float(c_pre_clip_norm.item())
-                critic_opt.update(critic, c_grads)
+                if config.compile_updates:
+                    do_actor = (total_env_steps % config.policy_delay < n_envs)
+                    if do_actor:
+                        c_loss, c_norm, a_norm = _compiled_critic_actor(o, a, r, no, d)
+                        mx.eval(c_loss, c_norm, a_norm, _state)
+                        last_a_grad_norm = float(a_norm.item())
+                    else:
+                        c_loss, c_norm = _compiled_critic_only(o, a, r, no, d)
+                        mx.eval(c_loss, c_norm, _state)
+                    last_c_grad_norm = float(c_norm.item())
+                else:
+                    # 1. Critic update
+                    c_loss, c_grads = c_grad_fn(
+                        critic, target_critic, target_actor, o, a, r, no, d,
+                        config.gamma, config.policy_noise, config.noise_clip, config.max_action,
+                    )
+                    c_grads, c_pre_clip_norm = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+                    last_c_grad_norm = float(c_pre_clip_norm.item())
+                    critic_opt.update(critic, c_grads)
 
-                # 2. Delayed actor + target update
-                if total_env_steps % config.policy_delay < n_envs:
-                    a_loss, a_grads = a_grad_fn(actor, critic, o)
-                    a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
-                    last_a_grad_norm = float(a_pre_clip_norm.item())
-                    actor_opt.update(actor, a_grads)
+                    # 2. Delayed actor + target update
+                    if total_env_steps % config.policy_delay < n_envs:
+                        a_loss, a_grads = a_grad_fn(actor, critic, o)
+                        a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+                        last_a_grad_norm = float(a_pre_clip_norm.item())
+                        actor_opt.update(actor, a_grads)
 
-                    soft_update(target_critic, critic, tau=config.tau)
-                    soft_update(target_actor, actor, tau=config.tau)
+                        soft_update(target_critic, critic, tau=config.tau)
+                        soft_update(target_actor, actor, tau=config.tau)
 
-                mx.eval(actor.parameters(), critic.parameters(), target_critic.parameters())
+                    mx.eval(actor.parameters(), critic.parameters(), target_critic.parameters())
 
             fps.end("update", n_envs)
 

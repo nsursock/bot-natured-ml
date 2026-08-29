@@ -15,6 +15,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 from dataclasses import replace
+from functools import partial
 
 from ..common import (
     EarlyStopper,
@@ -194,6 +195,33 @@ def train_sac(config: SACConfig | None = None, **overrides) -> tuple:
     log_alpha = mx.array(mx.log(mx.array(config.alpha)).item())
     alpha_lr = config.alpha_lr
 
+    if config.compile_updates:
+        _state = [actor.state, critic.state, target_critic.state,
+                  actor_opt.state, critic_opt.state, log_alpha]
+
+        @partial(mx.compile, inputs=_state, outputs=_state)
+        def _compiled_step(o, a, r, no, d, current_alpha, log_alpha_in):
+            c_loss, c_grads = c_grad_fn(
+                critic, target_critic, actor, o, a, r, no, d, current_alpha, config.gamma
+            )
+            c_norm = grad_norm(c_grads)
+            c_grads, _ = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+            critic_opt.update(critic, c_grads)
+
+            a_loss, a_grads = a_grad_fn(actor, critic, o, current_alpha)
+            a_norm = grad_norm(a_grads)
+            a_grads, _ = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+            actor_opt.update(actor, a_grads)
+
+            new_log_alpha = log_alpha_in
+            if config.learnable_alpha:
+                _, log_pi_for_alpha = actor.sample(o)
+                alpha_grad = -(log_pi_for_alpha + target_entropy).mean() * mx.exp(log_alpha_in)
+                new_log_alpha = log_alpha_in - alpha_lr * alpha_grad
+
+            soft_update(target_critic, critic, tau=config.tau)
+            return c_loss, a_loss, c_norm, a_norm, new_log_alpha
+
     fps = FPSTracker()
     logger = MetricsLogger(config.log_path)
     stopper = EarlyStopper(
@@ -238,29 +266,37 @@ def train_sac(config: SACConfig | None = None, **overrides) -> tuple:
 
             current_alpha = mx.exp(log_alpha) if config.learnable_alpha else mx.array(config.alpha)
 
-            # Critic update
-            c_loss, c_grads = c_grad_fn(
-                critic, target_critic, actor, o, a, r, no, d, current_alpha, config.gamma
-            )
-            c_grads, c_pre_clip_norm = clip_grad_norm(c_grads, config.max_grad_norm_critic)
-            last_c_grad_norm = float(c_pre_clip_norm.item())
-            critic_opt.update(critic, c_grads)
+            if config.compile_updates:
+                c_loss, a_loss, c_norm, a_norm, log_alpha = _compiled_step(
+                    o, a, r, no, d, current_alpha, log_alpha
+                )
+                mx.eval(c_loss, a_loss, c_norm, a_norm, _state)
+                last_c_grad_norm = float(c_norm.item())
+                last_a_grad_norm = float(a_norm.item())
+            else:
+                # Critic update
+                c_loss, c_grads = c_grad_fn(
+                    critic, target_critic, actor, o, a, r, no, d, current_alpha, config.gamma
+                )
+                c_grads, c_pre_clip_norm = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+                last_c_grad_norm = float(c_pre_clip_norm.item())
+                critic_opt.update(critic, c_grads)
 
-            # Actor update
-            a_loss, a_grads = a_grad_fn(actor, critic, o, current_alpha)
-            a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
-            last_a_grad_norm = float(a_pre_clip_norm.item())
-            actor_opt.update(actor, a_grads)
+                # Actor update
+                a_loss, a_grads = a_grad_fn(actor, critic, o, current_alpha)
+                a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+                last_a_grad_norm = float(a_pre_clip_norm.item())
+                actor_opt.update(actor, a_grads)
 
-            # Alpha update (manual SGD on log_alpha)
-            if config.learnable_alpha:
-                _, log_pi_for_alpha = actor.sample(o)
-                alpha_grad = -(log_pi_for_alpha + target_entropy).mean() * mx.exp(log_alpha)
-                log_alpha = log_alpha - alpha_lr * alpha_grad
+                # Alpha update (manual SGD on log_alpha)
+                if config.learnable_alpha:
+                    _, log_pi_for_alpha = actor.sample(o)
+                    alpha_grad = -(log_pi_for_alpha + target_entropy).mean() * mx.exp(log_alpha)
+                    log_alpha = log_alpha - alpha_lr * alpha_grad
 
-            # Target soft update
-            soft_update(target_critic, critic, tau=config.tau)
-            mx.eval(actor.parameters(), critic.parameters(), target_critic.parameters(), log_alpha)
+                # Target soft update
+                soft_update(target_critic, critic, tau=config.tau)
+                mx.eval(actor.parameters(), critic.parameters(), target_critic.parameters(), log_alpha)
             fps.end("update", 1)
 
         # --- Logging ---
@@ -374,6 +410,33 @@ def train_sac_vectorized(config: SACConfig | None = None, **overrides) -> tuple:
     log_alpha = mx.array(mx.log(mx.array(config.alpha)).item())
     alpha_lr = config.alpha_lr
 
+    if config.compile_updates:
+        _state = [actor.state, critic.state, target_critic.state,
+                  actor_opt.state, critic_opt.state, log_alpha]
+
+        @partial(mx.compile, inputs=_state, outputs=_state)
+        def _compiled_step(o, a, r, no, d, current_alpha, log_alpha_in):
+            c_loss, c_grads = c_grad_fn(
+                critic, target_critic, actor, o, a, r, no, d, current_alpha, config.gamma
+            )
+            c_norm = grad_norm(c_grads)
+            c_grads, _ = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+            critic_opt.update(critic, c_grads)
+
+            a_loss, a_grads = a_grad_fn(actor, critic, o, current_alpha)
+            a_norm = grad_norm(a_grads)
+            a_grads, _ = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+            actor_opt.update(actor, a_grads)
+
+            new_log_alpha = log_alpha_in
+            if config.learnable_alpha:
+                _, log_pi_for_alpha = actor.sample(o)
+                alpha_grad = -(log_pi_for_alpha + target_entropy).mean() * mx.exp(log_alpha_in)
+                new_log_alpha = log_alpha_in - alpha_lr * alpha_grad
+
+            soft_update(target_critic, critic, tau=config.tau)
+            return c_loss, a_loss, c_norm, a_norm, new_log_alpha
+
     fps = FPSTracker()
     logger = MetricsLogger(config.log_path)
     stopper = EarlyStopper(
@@ -428,29 +491,37 @@ def train_sac_vectorized(config: SACConfig | None = None, **overrides) -> tuple:
 
                 current_alpha = mx.exp(log_alpha) if config.learnable_alpha else mx.array(config.alpha)
 
-                # Critic update
-                c_loss, c_grads = c_grad_fn(
-                    critic, target_critic, actor, o, a, r, no, d, current_alpha, config.gamma
-                )
-                c_grads, c_pre_clip_norm = clip_grad_norm(c_grads, config.max_grad_norm_critic)
-                last_c_grad_norm = float(c_pre_clip_norm.item())
-                critic_opt.update(critic, c_grads)
+                if config.compile_updates:
+                    c_loss, a_loss, c_norm, a_norm, log_alpha = _compiled_step(
+                        o, a, r, no, d, current_alpha, log_alpha
+                    )
+                    mx.eval(c_loss, a_loss, c_norm, a_norm, _state)
+                    last_c_grad_norm = float(c_norm.item())
+                    last_a_grad_norm = float(a_norm.item())
+                else:
+                    # Critic update
+                    c_loss, c_grads = c_grad_fn(
+                        critic, target_critic, actor, o, a, r, no, d, current_alpha, config.gamma
+                    )
+                    c_grads, c_pre_clip_norm = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+                    last_c_grad_norm = float(c_pre_clip_norm.item())
+                    critic_opt.update(critic, c_grads)
 
-                # Actor update
-                a_loss, a_grads = a_grad_fn(actor, critic, o, current_alpha)
-                a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
-                last_a_grad_norm = float(a_pre_clip_norm.item())
-                actor_opt.update(actor, a_grads)
+                    # Actor update
+                    a_loss, a_grads = a_grad_fn(actor, critic, o, current_alpha)
+                    a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+                    last_a_grad_norm = float(a_pre_clip_norm.item())
+                    actor_opt.update(actor, a_grads)
 
-                # Alpha update
-                if config.learnable_alpha:
-                    _, log_pi_for_alpha = actor.sample(o)
-                    alpha_grad = -(log_pi_for_alpha + target_entropy).mean() * mx.exp(log_alpha)
-                    log_alpha = log_alpha - alpha_lr * alpha_grad
+                    # Alpha update
+                    if config.learnable_alpha:
+                        _, log_pi_for_alpha = actor.sample(o)
+                        alpha_grad = -(log_pi_for_alpha + target_entropy).mean() * mx.exp(log_alpha)
+                        log_alpha = log_alpha - alpha_lr * alpha_grad
 
-                # Target soft update
-                soft_update(target_critic, critic, tau=config.tau)
-                mx.eval(actor.parameters(), critic.parameters(), target_critic.parameters(), log_alpha)
+                    # Target soft update
+                    soft_update(target_critic, critic, tau=config.tau)
+                    mx.eval(actor.parameters(), critic.parameters(), target_critic.parameters(), log_alpha)
 
             fps.end("update", n_envs)
 

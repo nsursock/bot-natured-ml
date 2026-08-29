@@ -1587,3 +1587,86 @@ class TestTd3Vectorized:
         )
         assert metrics[-1].get("stopped_early") is True
         assert metrics[-1].get("stop_reason") == "target"
+
+
+# ------------------------------------------------------------------------------
+# mx.compile update tests
+# ------------------------------------------------------------------------------
+
+class TestCompileUpdates:
+    """Verify compile_updates=True produces finite metrics and doesn't break."""
+
+    @pytest.mark.parametrize("n_envs", [1, 8])
+    def test_ppo_compiled_finite(self, n_envs):
+        """PPO with compile_updates=True runs and produces finite metrics."""
+        model, metrics = train_ppo_vectorized(
+            epochs=10, steps_per_epoch=256, n_envs=n_envs,
+            compile_updates=True, eval_interval=10, eval_episodes=2, seed=0,
+        )
+        m = metrics[0]
+        for k in ["policy_loss", "value_loss", "actor_grad_norm", "critic_grad_norm"]:
+            assert math.isfinite(m[k]), f"NaN/Inf in {k}"
+        assert m["actor_grad_norm"] > 0
+        assert m["critic_grad_norm"] > 0
+
+    @pytest.mark.parametrize("n_envs", [1, 8])
+    def test_sac_compiled_finite(self, n_envs):
+        """SAC with compile_updates=True runs and produces finite metrics."""
+        total = max(500, n_envs * 16)
+        actor, metrics = train_sac_vectorized(
+            total_steps=total, n_envs=n_envs, batch_size=32,
+            warmup_steps=max(100, n_envs * 4),
+            log_interval=total, eval_interval=total,
+            eval_episodes=2, seed=0, compile_updates=True,
+        )
+        m = metrics[0]
+        for k in ["q1_loss", "q2_loss", "actor_loss", "alpha_loss"]:
+            assert math.isfinite(m[k]), f"NaN/Inf in {k} at n_envs={n_envs}"
+        assert m["alpha_value"] > 0
+
+    @pytest.mark.parametrize("n_envs", [1, 8])
+    def test_td3_compiled_finite(self, n_envs):
+        """TD3 with compile_updates=True runs and produces finite metrics."""
+        total = max(500, n_envs * 16)
+        actor, metrics = train_td3_vectorized(
+            total_steps=total, n_envs=n_envs, batch_size=32,
+            warmup_steps=max(100, n_envs * 4),
+            log_interval=total, eval_interval=total,
+            eval_episodes=2, seed=0, compile_updates=True,
+        )
+        m = metrics[0]
+        for k in ["q1_loss", "q2_loss", "actor_loss"]:
+            assert math.isfinite(m[k]), f"NaN/Inf in {k} at n_envs={n_envs}"
+        assert math.isfinite(m["twin_q_diff"])
+
+    def test_ppo_compiled_preserves_truncation(self):
+        """PPO with compile still handles truncation correctly."""
+        model, metrics = train_ppo_vectorized(
+            epochs=10, steps_per_epoch=256, n_envs=8, max_steps=20,
+            compile_updates=True, eval_interval=10, eval_episodes=2, seed=0,
+        )
+        m = metrics[0]
+        assert math.isfinite(m["value_loss"])
+        assert math.isfinite(m["explained_variance"])
+
+    def test_sac_compiled_preserves_truncation(self):
+        """SAC with compile still handles truncation bootstrap."""
+        actor, metrics = train_sac_vectorized(
+            total_steps=500, n_envs=8, batch_size=32, max_steps=20,
+            warmup_steps=100, log_interval=500, eval_interval=500,
+            eval_episodes=2, seed=0, compile_updates=True,
+        )
+        m = metrics[0]
+        assert math.isfinite(m["q1_loss"])
+        assert math.isfinite(m["target_q_value"])
+
+    def test_td3_compiled_preserves_truncation(self):
+        """TD3 with compile still handles truncation bootstrap."""
+        actor, metrics = train_td3_vectorized(
+            total_steps=500, n_envs=8, batch_size=32, max_steps=20,
+            warmup_steps=100, log_interval=500, eval_interval=500,
+            eval_episodes=2, seed=0, compile_updates=True,
+        )
+        m = metrics[0]
+        assert math.isfinite(m["q1_loss"])
+        assert math.isfinite(m["target_q_mean"])
