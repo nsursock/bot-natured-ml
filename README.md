@@ -1,4 +1,4 @@
-# bot-natured-ml
+# Bot Natured Machine Learning
 
 Reinforcement learning algorithms implemented from scratch in [Apple MLX](https://github.com/ml-explore/mlx) for on-device training on Apple Silicon.
 
