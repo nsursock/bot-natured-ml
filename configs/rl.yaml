@@ -24,6 +24,9 @@ ppo:
   # Gradient clipping (0 = no clipping)
   max_grad_norm: 0.5
 
+  # Entropy bonus coefficient (0 = no entropy bonus)
+  ent_coef: 0.01
+
   # Evaluation
   eval_interval: 10          # eval every N epochs
   eval_episodes: 5

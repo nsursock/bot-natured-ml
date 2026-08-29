@@ -20,6 +20,7 @@ ppo:
   seed: 42
   lr_schedule: linear
   max_grad_norm: 0.5
+  ent_coef: 0.01
   eval_interval: 20
   eval_episodes: 10
   max_steps: 500

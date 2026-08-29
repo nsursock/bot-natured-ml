@@ -49,6 +49,9 @@ class PPOConfig:
     # Gradient clipping (0 = no clipping)
     max_grad_norm: float = 0.5
 
+    # Entropy bonus coefficient (0 = no entropy bonus)
+    ent_coef: float = 0.01
+
     # Evaluation
     eval_interval: int = 10       # eval every N epochs
     eval_episodes: int = 5

@@ -64,7 +64,7 @@ def compute_gae(rewards, values, dones, trunc_values, gamma=0.99, gae_lambda=0.9
     return returns, adv_array, adv_mean, adv_std
 
 
-def ppo_loss(model, obs, actions, old_log_probs, returns, advantages, clip_eps=0.2):
+def ppo_loss(model, obs, actions, old_log_probs, returns, advantages, clip_eps=0.2, ent_coef=0.01):
     logits, values = model(obs)
     log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
     action_log_probs = log_probs[mx.arange(actions.shape[0]), actions]
@@ -75,7 +75,8 @@ def ppo_loss(model, obs, actions, old_log_probs, returns, advantages, clip_eps=0
 
     actor_loss = -mx.minimum(surr1, surr2).mean()
     critic_loss = 0.5 * ((values - returns) ** 2).mean()
-    return actor_loss + 0.5 * critic_loss
+    entropy = -(mx.softmax(logits, axis=-1) * log_probs).sum(axis=-1).mean()
+    return actor_loss + 0.5 * critic_loss - ent_coef * entropy
 
 
 def _compute_ppo_metrics(model, obs, actions, old_log_probs, returns, advantages, clip_eps):
@@ -88,7 +89,7 @@ def _compute_ppo_metrics(model, obs, actions, old_log_probs, returns, advantages
     approx_kl = (old_log_probs - action_log_probs).mean()
     clip_frac = (mx.abs(ratios - 1.0) > clip_eps).astype(mx.float32).mean()
 
-    probs = mx.softmax(logits)
+    probs = mx.softmax(logits, axis=-1)
     entropy = -(probs * log_probs).sum(axis=-1).mean()
 
     actor_loss = -mx.minimum(
@@ -242,18 +243,32 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
         act_tensor = mx.array(act_buf)
         logp_tensor = mx.stack(logp_buf)
 
+        # --- Metrics (pre-update) ---
+        # Compute diagnostics on the model that generated the rollout, before
+        # any SGD step. Computing them post-update (as before) described the
+        # updated model's behavior on the old batch — a different policy.
+        metrics = _compute_ppo_metrics(
+            model, obs_tensor, act_tensor, logp_tensor, returns, advantages, config.clip_eps
+        )
+
         # --- SGD updates ---
         fps.begin("update")
         actor_grad_norm = 0.0
         critic_grad_norm = 0.0
         for sgd_epoch in range(config.sgd_epochs):
             loss, grads = loss_and_grad_fn(
-                model, obs_tensor, act_tensor, logp_tensor, returns, advantages, config.clip_eps
+                model, obs_tensor, act_tensor, logp_tensor, returns, advantages,
+                config.clip_eps, config.ent_coef,
             )
             # Capture pre-clip grad norms from the first SGD pass — these are
             # the gradients w.r.t. the model that generated the rollout, before
             # any in-epoch update. Recomputing after the update (as before)
             # measured a different loss surface on updated weights.
+            # NOTE: only the first sub-epoch's gradient is logged. Sub-epochs
+            # 2..N update the model further and their gradients are not
+            # represented in actor_grad_norm/critic_grad_norm. This is a
+            # deliberate choice: the first gradient is the one that
+            # corresponds to the rollout-generating policy.
             if sgd_epoch == 0:
                 actor_grad_norm = float(sub_grad_norm(grads, "actor").item())
                 critic_grad_norm = float(sub_grad_norm(grads, "critic").item())
@@ -261,11 +276,6 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
             optimizer.update(model, grads)
             mx.eval(model.parameters(), optimizer.state)
         fps.end("update", config.sgd_epochs)
-
-        # --- Metrics ---
-        metrics = _compute_ppo_metrics(
-            model, obs_tensor, act_tensor, logp_tensor, returns, advantages, config.clip_eps
-        )
 
         metrics["actor_grad_norm"] = actor_grad_norm
         metrics["critic_grad_norm"] = critic_grad_norm

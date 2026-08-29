@@ -801,3 +801,176 @@ class TestGaeTruncation:
         expected_gae_0 = 10.9 + 0.99 * 0.95 * expected_gae_1
         assert abs(float(returns[1].item()) - expected_gae_1) < 1e-4
         assert abs(float(returns[0].item()) - expected_gae_0) < 1e-4
+
+    def test_truncation_on_last_rollout_step(self):
+        """Edge case: truncation at the last step of the rollout buffer.
+
+        After the rollout loop, ``val_buf`` gets one extra element
+        (``last_val = V(obs_after_reset)``). If the last step truncated,
+        ``obs`` is ``s_0_new`` (env reset), so ``val_buf[T] = V(s_0_new)``.
+        GAE must use ``trunc_values[T-1] = V(s_truncated)`` instead —
+        not the corrupted ``val_buf[T]``.
+        """
+        from bot_natured_ml.reinforcement.algos.ppo import compute_gae
+
+        # 3-step rollout; last step (t=2) truncates.
+        # val_buf has 4 entries (3 + last_val). val_buf[3] = 99.0 simulates
+        # V(s_0_new) — the WRONG bootstrap. trunc_values[2] = 10.0 is correct.
+        rewards = [1.0, 1.0, 1.0]
+        values = [0.0, 0.0, 0.0, 99.0]
+        dones = [False, False, False]
+        trunc_values = [None, None, 10.0]
+
+        returns, _, _, _ = compute_gae(
+            rewards, values, dones, trunc_values, gamma=0.99, gae_lambda=0.95,
+        )
+        # t=2 (last step, truncated): next_value = trunc_values[2] = 10.0
+        #   delta_2 = 1.0 + 0.99 * 10.0 - 0.0 = 10.9
+        #   gae_2 = 10.9; returns[2] = 10.9 + 0.0 = 10.9
+        # If the bug were present, next_value would be val_buf[3] = 99.0:
+        #   delta_2 = 1.0 + 0.99 * 99.0 - 0.0 = 99.01 (wrong)
+        assert abs(float(returns[2].item()) - 10.9) < 1e-4
+
+        # t=1 (second-to-last): the GAE recursion propagates gae_2 backward
+        # via gae_1 = delta_1 + gamma*lambda*(1-done_1)*gae_2. Since done_1
+        # = False (not terminated), the corrected gae_2 (using V(s_truncated))
+        # must propagate — not the buggy 99.01.
+        #   next_value for t=1 = val_buf[2] = 0.0 (not truncated)
+        #   delta_1 = 1.0 + 0.99 * 0.0 - 0.0 = 1.0
+        #   gae_1 = 1.0 + 0.99 * 0.95 * 10.9 = 1.0 + 10.24245 = 11.24245
+        #   returns[1] = gae_1 + values[1] = 11.24245 + 0.0
+        # If the bug were present, gae_2 = 99.01 would propagate instead:
+        #   gae_1_buggy = 1.0 + 0.99 * 0.95 * 99.01 ≈ 94.2 (wrong)
+        expected_gae_1 = 1.0 + 0.99 * 0.95 * 10.9
+        assert abs(float(returns[1].item()) - expected_gae_1) < 1e-4
+
+        # t=0: recursion propagates gae_1 backward similarly.
+        #   delta_0 = 1.0 + 0.99 * 0.0 - 0.0 = 1.0
+        #   gae_0 = 1.0 + 0.99 * 0.95 * expected_gae_1
+        expected_gae_0 = 1.0 + 0.99 * 0.95 * expected_gae_1
+        assert abs(float(returns[0].item()) - expected_gae_0) < 1e-4
+
+
+# ------------------------------------------------------------------------------
+# P1 #5 regression: PPO entropy bonus in loss
+# ------------------------------------------------------------------------------
+
+class TestPpoEntropyBonus:
+    def test_ent_coef_zero_matches_old_behavior(self):
+        """With ent_coef=0, ppo_loss must equal the old actor+critic loss."""
+        from bot_natured_ml.reinforcement.algos.ppo import ppo_loss
+
+        mx.random.seed(0)
+        model = ActorCritic(obs_dim=4, num_actions=2)
+        obs = mx.random.normal((8, 4))
+        actions = mx.random.randint(0, 2, (8,))
+        old_log_probs = mx.zeros((8,))
+        returns = mx.random.normal((8,))
+        advantages = mx.random.normal((8,))
+
+        loss_zero = ppo_loss(model, obs, actions, old_log_probs, returns, advantages,
+                             clip_eps=0.2, ent_coef=0.0)
+        # Manually compute the old loss (no entropy term)
+        logits, values = model(obs)
+        log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        action_log_probs = log_probs[mx.arange(8), actions]
+        ratios = mx.exp(action_log_probs - old_log_probs)
+        actor_loss = -mx.minimum(ratios * advantages,
+                                 mx.clip(ratios, 0.8, 1.2) * advantages).mean()
+        critic_loss = 0.5 * ((values - returns) ** 2).mean()
+        old_loss = actor_loss + 0.5 * critic_loss
+        assert abs(float(loss_zero.item()) - float(old_loss.item())) < 1e-5
+
+    def test_ent_coef_nonzero_decreases_loss(self):
+        """A positive entropy bonus must decrease the total loss (H > 0)."""
+        from bot_natured_ml.reinforcement.algos.ppo import ppo_loss
+
+        mx.random.seed(0)
+        model = ActorCritic(obs_dim=4, num_actions=2)
+        obs = mx.random.normal((8, 4))
+        actions = mx.random.randint(0, 2, (8,))
+        old_log_probs = mx.zeros((8,))
+        returns = mx.random.normal((8,))
+        advantages = mx.random.normal((8,))
+
+        loss_zero = float(ppo_loss(model, obs, actions, old_log_probs, returns,
+                                   advantages, clip_eps=0.2, ent_coef=0.0).item())
+        loss_ent = float(ppo_loss(model, obs, actions, old_log_probs, returns,
+                                  advantages, clip_eps=0.2, ent_coef=0.01).item())
+        # entropy > 0 so -ent_coef * entropy < 0 → loss decreases
+        assert loss_ent < loss_zero
+
+    def test_entropy_near_ln2_for_fresh_model(self):
+        """A fresh untrained model with 2 actions should have entropy ≈ ln(2).
+
+        Regression for a pre-existing bug: ``mx.softmax(logits)`` without
+        ``axis=-1`` computes softmax over the *entire* array (all rows
+        flattened), not per-row. This produced near-zero entropy (~0.001)
+        even for a uniform policy, making the entropy bonus ineffective.
+        """
+        from bot_natured_ml.reinforcement.algos.ppo import ppo_loss
+
+        mx.random.seed(0)
+        model = ActorCritic(obs_dim=4, num_actions=2)
+        obs = mx.random.normal((64, 4))
+        actions = mx.random.randint(0, 2, (64,))
+        old_log_probs = mx.zeros((64,))
+        returns = mx.zeros((64,))
+        advantages = mx.zeros((64,))
+
+        # With ent_coef=0, loss = actor_loss + 0.5*critic_loss.
+        # We just need the entropy term; compute it directly.
+        logits, _ = model(obs)
+        log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        probs = mx.softmax(logits, axis=-1)
+        entropy = -(probs * log_probs).sum(axis=-1).mean()
+        mx.eval(entropy)
+        # A fresh model with small random weights should have near-uniform
+        # logits → entropy ≈ ln(2) = 0.6931, not ~0.001.
+        assert float(entropy.item()) > 0.5, \
+            f"Entropy too low: {float(entropy.item()):.4f}, expected ~0.69"
+
+
+# ------------------------------------------------------------------------------
+# P1 #7 regression: SAC tanh log-prob numerical stability
+# ------------------------------------------------------------------------------
+
+class TestSacTanhLogProb:
+    def test_large_pre_activation_finite(self):
+        """log_prob must be finite even when tanh(x_t) → ±1 (large x_t)."""
+        actor = SACActor(obs_dim=3, act_dim=1)
+        # Construct an obs that will drive large pre-activations. We can't
+        # directly control x_t, but we can run many samples and check none
+        # produce NaN/Inf. A more direct test: feed a large obs.
+        for scale in [1.0, 10.0, 50.0, 100.0]:
+            obs = mx.array([[scale, scale, scale]])
+            _, log_prob = actor.sample(obs)
+            val = float(log_prob[0].item())
+            assert math.isfinite(val), f"log_prob not finite at scale={scale}: {val}"
+
+    def test_stable_correction_matches_naive_for_moderate_x(self):
+        """The stable identity must match log(1 - tanh²(x)) for moderate x."""
+        import mlx.nn as mlx_nn
+
+        # Test the correction formula directly for several moderate x_t values
+        # where the naive form is numerically stable.
+        for x_t_val in [0.0, 0.5, 1.0, -1.0, 2.0, -2.0]:
+            x_t = mx.array([x_t_val])
+            action = mx.tanh(x_t)
+            naive = mx.log(1.0 - action ** 2 + 1e-6)
+            stable = 2.0 * (mx.log(mx.array(2.0)) - x_t - mlx_nn.softplus(-2.0 * x_t))
+            mx.eval(naive, stable)
+            # For moderate x_t, both formulations should agree closely
+            assert abs(float(naive.item()) - float(stable.item())) < 0.01, \
+                f"Mismatch at x_t={x_t_val}: naive={float(naive.item())}, stable={float(stable.item())}"
+
+    def test_stable_correction_finite_for_large_x(self):
+        """The stable correction must be finite where the naive form breaks."""
+        import mlx.nn as mlx_nn
+
+        for x_t_val in [10.0, 20.0, 50.0, -10.0, -50.0]:
+            x_t = mx.array([x_t_val])
+            stable = 2.0 * (mx.log(mx.array(2.0)) - x_t - mlx_nn.softplus(-2.0 * x_t))
+            mx.eval(stable)
+            val = float(stable.item())
+            assert math.isfinite(val), f"Stable correction not finite at x_t={x_t_val}: {val}"

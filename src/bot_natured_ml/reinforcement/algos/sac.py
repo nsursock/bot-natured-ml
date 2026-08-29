@@ -55,7 +55,13 @@ class SACActor(nn.Module):
 
         log_prob = -0.5 * (((x_t - mean) / std) ** 2 + 2 * log_std + mx.log(2 * 3.14159265))
         log_prob = log_prob.sum(axis=-1, keepdims=True)
-        log_prob -= mx.log(1.0 - action ** 2 + 1e-6).sum(axis=-1, keepdims=True)
+        # Stable tanh Jacobian correction. The naive form log(1 - tanh²(x))
+        # underflows to log(0) when x is large (tanh → ±1). Using the
+        # identity log(1 - tanh²(x)) = 2*(log(2) - x - softplus(-2x))
+        # avoids the cancellation entirely.
+        # See: https://arxiv.org/abs/1801.00690 (Appendix C, Eq. 21)
+        correction = 2.0 * (mx.log(mx.array(2.0)) - x_t - nn.softplus(-2.0 * x_t))
+        log_prob -= correction.sum(axis=-1, keepdims=True)
         return action * self.max_action, log_prob
 
 
