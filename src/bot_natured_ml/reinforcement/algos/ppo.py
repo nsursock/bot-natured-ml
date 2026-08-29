@@ -27,12 +27,28 @@ from ..envs import CartPoleEnv, CartPoleVectorEnv
 
 
 class ActorCritic(nn.Module):
+    """Actor-Critic with orthogonal initialization (matching PureJaxRL/CleanRL).
+
+    Hidden layers: orthogonal(sqrt(2)) — standard for ReLU networks.
+    Actor head: orthogonal(0.01) — small gain keeps initial policy near-uniform.
+    Critic head: orthogonal(1.0) — standard scale for value output.
+    """
+
     def __init__(self, obs_dim: int, num_actions: int, hidden_dim: int = 64):
         super().__init__()
+        # Shared trunk
         self.fc1 = nn.Linear(obs_dim, hidden_dim)
         self.fc2 = nn.Linear(hidden_dim, hidden_dim)
+        # Actor head: small gain for near-uniform initial policy
         self.actor = nn.Linear(hidden_dim, num_actions)
+        # Critic head: standard scale
         self.critic = nn.Linear(hidden_dim, 1)
+
+        # Apply orthogonal initialization
+        self.fc1.weight = nn.init.orthogonal(math.sqrt(2))(self.fc1.weight)
+        self.fc2.weight = nn.init.orthogonal(math.sqrt(2))(self.fc2.weight)
+        self.actor.weight = nn.init.orthogonal(0.01)(self.actor.weight)
+        self.critic.weight = nn.init.orthogonal(1.0)(self.critic.weight)
 
     def __call__(self, x: mx.array):
         h = nn.relu(self.fc1(x))
@@ -108,7 +124,7 @@ def compute_gae_vectorized(
     return returns, adv_array, adv_mean, adv_std
 
 
-def ppo_loss(model, obs, actions, old_log_probs, returns, advantages, clip_eps=0.2, ent_coef=0.01):
+def ppo_loss(model, obs, actions, old_log_probs, old_values, returns, advantages, clip_eps=0.2, ent_coef=0.01):
     logits, values = model(obs)
     log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
     action_log_probs = log_probs[mx.arange(actions.shape[0]), actions]
@@ -118,12 +134,17 @@ def ppo_loss(model, obs, actions, old_log_probs, returns, advantages, clip_eps=0
     surr2 = mx.clip(ratios, 1.0 - clip_eps, 1.0 + clip_eps) * advantages
 
     actor_loss = -mx.minimum(surr1, surr2).mean()
-    critic_loss = 0.5 * ((values - returns) ** 2).mean()
+    # Value loss clipping (as in PureJaxRL/CleanRL): clip the value prediction
+    # change from the old value, then take the worse of clipped/unclipped MSE.
+    values_clipped = old_values + mx.clip(values - old_values, -clip_eps, clip_eps)
+    value_losses = (values - returns) ** 2
+    value_losses_clipped = (values_clipped - returns) ** 2
+    critic_loss = 0.5 * mx.maximum(value_losses, value_losses_clipped).mean()
     entropy = -(mx.softmax(logits, axis=-1) * log_probs).sum(axis=-1).mean()
     return actor_loss + 0.5 * critic_loss - ent_coef * entropy
 
 
-def _compute_ppo_metrics(model, obs, actions, old_log_probs, returns, advantages, clip_eps):
+def _compute_ppo_metrics(model, obs, actions, old_log_probs, old_values, returns, advantages, clip_eps):
     """Extra forward pass to compute diagnostic metrics (cheap inference)."""
     logits, values = model(obs)
     log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
@@ -140,7 +161,10 @@ def _compute_ppo_metrics(model, obs, actions, old_log_probs, returns, advantages
         ratios * advantages,
         mx.clip(ratios, 1.0 - clip_eps, 1.0 + clip_eps) * advantages,
     ).mean()
-    critic_loss = 0.5 * ((values - returns) ** 2).mean()
+    values_clipped = old_values + mx.clip(values - old_values, -clip_eps, clip_eps)
+    value_losses = (values - returns) ** 2
+    value_losses_clipped = (values_clipped - returns) ** 2
+    critic_loss = 0.5 * mx.maximum(value_losses, value_losses_clipped).mean()
     ev = explained_variance(returns, values)
 
     return {
@@ -212,17 +236,17 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
     model = ActorCritic(
         obs_dim=config.obs_dim, num_actions=config.num_actions, hidden_dim=config.hidden_dim
     )
-    optimizer = optim.Adam(learning_rate=config.learning_rate)
+    optimizer = optim.Adam(learning_rate=config.learning_rate, eps=1e-5)
 
     loss_and_grad_fn = nn.value_and_grad(model, ppo_loss)
     if config.compile_updates:
         _state = [model.state, optimizer.state]
 
         @partial(mx.compile, inputs=_state, outputs=_state)
-        def _compiled_step(obs, actions, old_log_probs, returns, advantages,
+        def _compiled_step(obs, actions, old_log_probs, old_values, returns, advantages,
                            clip_eps, ent_coef):
             loss, grads = loss_and_grad_fn(
-                model, obs, actions, old_log_probs, returns, advantages,
+                model, obs, actions, old_log_probs, old_values, returns, advantages,
                 clip_eps, ent_coef,
             )
             actor_norm = sub_grad_norm(grads, "actor")
@@ -301,50 +325,66 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
         obs_tensor = mx.stack(obs_buf)
         act_tensor = mx.array(act_buf)
         logp_tensor = mx.stack(logp_buf)
+        old_values_tensor = mx.array(val_buf[:-1])  # rollout values (excl. bootstrap)
 
         # --- Metrics (pre-update) ---
         # Compute diagnostics on the model that generated the rollout, before
         # any SGD step. Computing them post-update (as before) described the
         # updated model's behavior on the old batch — a different policy.
         metrics = _compute_ppo_metrics(
-            model, obs_tensor, act_tensor, logp_tensor, returns, advantages, config.clip_eps
+            model, obs_tensor, act_tensor, logp_tensor, old_values_tensor,
+            returns, advantages, config.clip_eps
         )
 
-        # --- SGD updates ---
+        # --- SGD updates (with minibatching) ---
+        batch_size = obs_tensor.shape[0]
+        mb_size = batch_size // config.num_minibatches
+        # Shuffle indices for minibatching
+        perm = mx.random.permutation(batch_size)
+
         fps.begin("update")
         actor_grad_norm = 0.0
         critic_grad_norm = 0.0
+        first_mb_done = False
         for sgd_epoch in range(config.sgd_epochs):
-            if config.compile_updates:
-                loss, a_norm, c_norm = _compiled_step(
-                    obs_tensor, act_tensor, logp_tensor, returns, advantages,
-                    config.clip_eps, config.ent_coef,
-                )
-                mx.eval(loss, a_norm, c_norm, _state)
-                if sgd_epoch == 0:
-                    actor_grad_norm = float(a_norm.item())
-                    critic_grad_norm = float(c_norm.item())
-            else:
-                loss, grads = loss_and_grad_fn(
-                    model, obs_tensor, act_tensor, logp_tensor, returns, advantages,
-                    config.clip_eps, config.ent_coef,
-                )
-                # Capture pre-clip grad norms from the first SGD pass — these are
-                # the gradients w.r.t. the model that generated the rollout, before
-                # any in-epoch update. Recomputing after the update (as before)
-                # measured a different loss surface on updated weights.
-                # NOTE: only the first sub-epoch's gradient is logged. Sub-epochs
-                # 2..N update the model further and their gradients are not
-                # represented in actor_grad_norm/critic_grad_norm. This is a
-                # deliberate choice: the first gradient is the one that
-                # corresponds to the rollout-generating policy.
-                if sgd_epoch == 0:
-                    actor_grad_norm = float(sub_grad_norm(grads, "actor").item())
-                    critic_grad_norm = float(sub_grad_norm(grads, "critic").item())
-                grads, _ = clip_grad_norm(grads, config.max_grad_norm)
-                optimizer.update(model, grads)
-                mx.eval(model.parameters(), optimizer.state)
-        fps.end("update", config.sgd_epochs)
+            for mb_idx in range(config.num_minibatches):
+                start = mb_idx * mb_size
+                end = start + mb_size
+                mb_perm = perm[start:end]
+                mb_obs = obs_tensor[mb_perm]
+                mb_act = act_tensor[mb_perm]
+                mb_logp = logp_tensor[mb_perm]
+                mb_old_val = old_values_tensor[mb_perm]
+                mb_ret = returns[mb_perm]
+                mb_adv = advantages[mb_perm]
+                # Per-minibatch advantage normalization
+                mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+
+                if config.compile_updates:
+                    loss, a_norm, c_norm = _compiled_step(
+                        mb_obs, mb_act, mb_logp, mb_old_val, mb_ret, mb_adv,
+                        config.clip_eps, config.ent_coef,
+                    )
+                    mx.eval(loss, a_norm, c_norm, _state)
+                    if not first_mb_done:
+                        actor_grad_norm = float(a_norm.item())
+                        critic_grad_norm = float(c_norm.item())
+                else:
+                    loss, grads = loss_and_grad_fn(
+                        model, mb_obs, mb_act, mb_logp, mb_old_val, mb_ret, mb_adv,
+                        config.clip_eps, config.ent_coef,
+                    )
+                    # Capture pre-clip grad norms from the first minibatch of the
+                    # first SGD epoch — gradients w.r.t. the rollout-generating
+                    # model, before any in-epoch update.
+                    if not first_mb_done:
+                        actor_grad_norm = float(sub_grad_norm(grads, "actor").item())
+                        critic_grad_norm = float(sub_grad_norm(grads, "critic").item())
+                    grads, _ = clip_grad_norm(grads, config.max_grad_norm)
+                    optimizer.update(model, grads)
+                    mx.eval(model.parameters(), optimizer.state)
+                first_mb_done = True
+        fps.end("update", config.sgd_epochs * config.num_minibatches)
 
         metrics["actor_grad_norm"] = actor_grad_norm
         metrics["critic_grad_norm"] = critic_grad_norm
@@ -395,6 +435,16 @@ def train_ppo_vectorized(config: PPOConfig | None = None, **overrides) -> tuple[
     Collects ``steps_per_epoch`` total steps per epoch (not per env), so
     the rollout loop runs ``steps_per_epoch // n_envs`` iterations.
 
+    .. warning::
+        ``steps_per_epoch`` is the **total** number of env steps collected
+        per epoch across all environments, not per-env. With ``n_envs=64``
+        and ``steps_per_epoch=512``, each env runs ``512 // 64 = 8`` steps.
+        If the per-env rollout length is too short relative to the episode
+        horizon (``max_steps``), GAE advantage estimates degrade because
+        they rely heavily on value-function bootstrapping rather than
+        realized returns. Empirically, ``steps_per_epoch // n_envs``
+        should be at least ``max_steps // 4`` for stable learning.
+
     Preserves all P0/P1 fixes:
     - GAE truncation bootstrap with V(s_truncated) (P0 #3)
     - Pre-clip grad norms from first SGD epoch (P0 #1)
@@ -416,6 +466,20 @@ def train_ppo_vectorized(config: PPOConfig | None = None, **overrides) -> tuple[
     n_steps = config.steps_per_epoch // n_envs  # env iterations per epoch
     assert n_steps > 0, f"steps_per_epoch ({config.steps_per_epoch}) must be >= n_envs ({n_envs})"
 
+    # Guardrail: warn if per-env rollout is too short for GAE quality.
+    # Empirical sweep on CartPole showed degradation below max_steps // 4.
+    min_rollout = config.max_steps // 4
+    if n_steps < min_rollout:
+        import warnings
+        warnings.warn(
+            f"Per-env rollout length is {n_steps} steps (steps_per_epoch="
+            f"{config.steps_per_epoch} // n_envs={n_envs}), which is less "
+            f"than max_steps//4 = {min_rollout}. GAE advantage estimates "
+            f"may degrade — consider reducing n_envs or increasing "
+            f"steps_per_epoch.",
+            stacklevel=2,
+        )
+
     if config.seed is not None:
         mx.random.seed(config.seed)
 
@@ -424,17 +488,17 @@ def train_ppo_vectorized(config: PPOConfig | None = None, **overrides) -> tuple[
     model = ActorCritic(
         obs_dim=config.obs_dim, num_actions=config.num_actions, hidden_dim=config.hidden_dim
     )
-    optimizer = optim.Adam(learning_rate=config.learning_rate)
+    optimizer = optim.Adam(learning_rate=config.learning_rate, eps=1e-5)
 
     loss_and_grad_fn = nn.value_and_grad(model, ppo_loss)
     if config.compile_updates:
         _state = [model.state, optimizer.state]
 
         @partial(mx.compile, inputs=_state, outputs=_state)
-        def _compiled_step(obs, actions, old_log_probs, returns, advantages,
+        def _compiled_step(obs, actions, old_log_probs, old_values, returns, advantages,
                            clip_eps, ent_coef):
             loss, grads = loss_and_grad_fn(
-                model, obs, actions, old_log_probs, returns, advantages,
+                model, obs, actions, old_log_probs, old_values, returns, advantages,
                 clip_eps, ent_coef,
             )
             actor_norm = sub_grad_norm(grads, "actor")
@@ -523,41 +587,62 @@ def train_ppo_vectorized(config: PPOConfig | None = None, **overrides) -> tuple[
         obs_flat = obs_buf.reshape(-1, config.obs_dim)
         act_flat = act_buf.reshape(-1)
         logp_flat = logp_buf.reshape(-1)
+        old_values_flat = val_buf.reshape(-1)  # rollout values (excl. bootstrap)
         returns_flat = returns.reshape(-1)
         adv_flat = advantages.reshape(-1)
 
         # --- Metrics (pre-update) --- (P1 #6)
         metrics = _compute_ppo_metrics(
-            model, obs_flat, act_flat, logp_flat, returns_flat, adv_flat, config.clip_eps
+            model, obs_flat, act_flat, logp_flat, old_values_flat,
+            returns_flat, adv_flat, config.clip_eps
         )
 
-        # --- SGD updates ---
+        # --- SGD updates (with minibatching) ---
+        batch_size = obs_flat.shape[0]
+        mb_size = batch_size // config.num_minibatches
+        perm = mx.random.permutation(batch_size)
+
         fps.begin("update")
         actor_grad_norm = 0.0
         critic_grad_norm = 0.0
+        first_mb_done = False
         for sgd_epoch in range(config.sgd_epochs):
-            if config.compile_updates:
-                loss, a_norm, c_norm = _compiled_step(
-                    obs_flat, act_flat, logp_flat, returns_flat, adv_flat,
-                    config.clip_eps, config.ent_coef,
-                )
-                mx.eval(loss, a_norm, c_norm, _state)
-                if sgd_epoch == 0:
-                    actor_grad_norm = float(a_norm.item())
-                    critic_grad_norm = float(c_norm.item())
-            else:
-                loss, grads = loss_and_grad_fn(
-                    model, obs_flat, act_flat, logp_flat, returns_flat, adv_flat,
-                    config.clip_eps, config.ent_coef,
-                )
-                # P0 #1: capture pre-clip grad norms from first SGD pass
-                if sgd_epoch == 0:
-                    actor_grad_norm = float(sub_grad_norm(grads, "actor").item())
-                    critic_grad_norm = float(sub_grad_norm(grads, "critic").item())
-                grads, _ = clip_grad_norm(grads, config.max_grad_norm)
-                optimizer.update(model, grads)
-                mx.eval(model.parameters(), optimizer.state)
-        fps.end("update", config.sgd_epochs)
+            for mb_idx in range(config.num_minibatches):
+                start = mb_idx * mb_size
+                end = start + mb_size
+                mb_perm = perm[start:end]
+                mb_obs = obs_flat[mb_perm]
+                mb_act = act_flat[mb_perm]
+                mb_logp = logp_flat[mb_perm]
+                mb_old_val = old_values_flat[mb_perm]
+                mb_ret = returns_flat[mb_perm]
+                mb_adv = adv_flat[mb_perm]
+                # Per-minibatch advantage normalization
+                mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+
+                if config.compile_updates:
+                    loss, a_norm, c_norm = _compiled_step(
+                        mb_obs, mb_act, mb_logp, mb_old_val, mb_ret, mb_adv,
+                        config.clip_eps, config.ent_coef,
+                    )
+                    mx.eval(loss, a_norm, c_norm, _state)
+                    if not first_mb_done:
+                        actor_grad_norm = float(a_norm.item())
+                        critic_grad_norm = float(c_norm.item())
+                else:
+                    loss, grads = loss_and_grad_fn(
+                        model, mb_obs, mb_act, mb_logp, mb_old_val, mb_ret, mb_adv,
+                        config.clip_eps, config.ent_coef,
+                    )
+                    # P0 #1: capture pre-clip grad norms from first minibatch
+                    if not first_mb_done:
+                        actor_grad_norm = float(sub_grad_norm(grads, "actor").item())
+                        critic_grad_norm = float(sub_grad_norm(grads, "critic").item())
+                    grads, _ = clip_grad_norm(grads, config.max_grad_norm)
+                    optimizer.update(model, grads)
+                    mx.eval(model.parameters(), optimizer.state)
+                first_mb_done = True
+        fps.end("update", config.sgd_epochs * config.num_minibatches)
 
         metrics["actor_grad_norm"] = actor_grad_norm
         metrics["critic_grad_norm"] = critic_grad_norm

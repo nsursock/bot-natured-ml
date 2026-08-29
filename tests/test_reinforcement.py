@@ -1255,10 +1255,11 @@ class TestPpoEntropyBonus:
         obs = mx.random.normal((8, 4))
         actions = mx.random.randint(0, 2, (8,))
         old_log_probs = mx.zeros((8,))
+        old_values = mx.zeros((8,))
         returns = mx.random.normal((8,))
         advantages = mx.random.normal((8,))
 
-        loss_zero = ppo_loss(model, obs, actions, old_log_probs, returns, advantages,
+        loss_zero = ppo_loss(model, obs, actions, old_log_probs, old_values, returns, advantages,
                              clip_eps=0.2, ent_coef=0.0)
         # Manually compute the old loss (no entropy term)
         logits, values = model(obs)
@@ -1267,7 +1268,10 @@ class TestPpoEntropyBonus:
         ratios = mx.exp(action_log_probs - old_log_probs)
         actor_loss = -mx.minimum(ratios * advantages,
                                  mx.clip(ratios, 0.8, 1.2) * advantages).mean()
-        critic_loss = 0.5 * ((values - returns) ** 2).mean()
+        values_clipped = old_values + mx.clip(values - old_values, -0.2, 0.2)
+        value_losses = (values - returns) ** 2
+        value_losses_clipped = (values_clipped - returns) ** 2
+        critic_loss = 0.5 * mx.maximum(value_losses, value_losses_clipped).mean()
         old_loss = actor_loss + 0.5 * critic_loss
         assert abs(float(loss_zero.item()) - float(old_loss.item())) < 1e-5
 
@@ -1280,12 +1284,13 @@ class TestPpoEntropyBonus:
         obs = mx.random.normal((8, 4))
         actions = mx.random.randint(0, 2, (8,))
         old_log_probs = mx.zeros((8,))
+        old_values = mx.zeros((8,))
         returns = mx.random.normal((8,))
         advantages = mx.random.normal((8,))
 
-        loss_zero = float(ppo_loss(model, obs, actions, old_log_probs, returns,
+        loss_zero = float(ppo_loss(model, obs, actions, old_log_probs, old_values, returns,
                                    advantages, clip_eps=0.2, ent_coef=0.0).item())
-        loss_ent = float(ppo_loss(model, obs, actions, old_log_probs, returns,
+        loss_ent = float(ppo_loss(model, obs, actions, old_log_probs, old_values, returns,
                                   advantages, clip_eps=0.2, ent_coef=0.01).item())
         # entropy > 0 so -ent_coef * entropy < 0 → loss decreases
         assert loss_ent < loss_zero

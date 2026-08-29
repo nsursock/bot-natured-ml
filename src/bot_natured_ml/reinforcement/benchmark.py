@@ -4,19 +4,25 @@ Driven by a YAML config file (default: ``configs/rl.yaml``). Each algorithm's
 hyperparameters are read from the config, so the benchmark always reflects the
 configured settings rather than hardcoded defaults.
 
-Each algorithm now returns ``(model, metrics_history)`` where ``metrics_history``
+Uses vectorized training functions (``train_ppo_vectorized``,
+``train_sac_vectorized``, ``train_td3_vectorized``) with configurable
+``n_envs`` and ``compile_updates``. Supports multi-seed runs for statistical
+reliability.
+
+Each algorithm returns ``(model, metrics_history)`` where ``metrics_history``
 is a list of per-interval diagnostic dicts. The benchmark collects these and
 writes them to a timestamped run directory under ``<repo_root>/logs/``.
 """
 
 import datetime
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from .config import RLConfig
-from .algos.ppo import train_ppo
-from .algos.sac import train_sac
-from .algos.td3 import train_td3
+from .algos.ppo import train_ppo_vectorized
+from .algos.sac import train_sac_vectorized
+from .algos.td3 import train_td3_vectorized
 
 
 # repo_root is the directory containing pyproject.toml / configs / src / tests.
@@ -32,65 +38,30 @@ def _default_log_dir() -> Path:
     return run_dir
 
 
-def run_benchmarks(
-    config: RLConfig | str | Path | None = None,
-    log_dir: str | Path | None = None,
-) -> dict:
-    """Run PPO, SAC, and TD3 benchmarks and print a summary table.
+def _run_single_seed(config: RLConfig, seed: int) -> dict:
+    """Run PPO, SAC, TD3 for a single seed. Returns per-algo results dict."""
+    # Override seed on all algos
+    config = replace(
+        config,
+        ppo=replace(config.ppo, seed=seed),
+        sac=replace(config.sac, seed=seed),
+        td3=replace(config.td3, seed=seed),
+    )
 
-    Parameters
-    ----------
-    config : RLConfig | str | Path | None
-        Either an ``RLConfig`` instance, a path to a YAML file, or ``None``
-        (uses defaults).
-    log_dir : str | Path | None
-        Where to write JSONL metrics. If ``None``, a timestamped directory
-        under ``<repo_root>/logs/`` is created automatically.
-
-    Returns
-    -------
-    dict
-        ``{"ppo": {...}, "sac": {...}, "td3": {...}}`` with time, SPS, steps,
-        solved flag, best eval, and ``metrics_history`` per algo. Also
-        includes ``"run_dir"`` with the log directory path.
-    """
-    if config is None:
-        config = RLConfig()
-    elif isinstance(config, (str, Path)):
-        config = RLConfig.from_yaml(config)
-
-    # Always log — auto-create timestamped dir if none provided.
-    if log_dir is None:
-        log_dir = _default_log_dir()
-    log_dir = Path(log_dir)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    config.ppo.log_path = str(log_dir / "ppo_metrics.jsonl")
-    config.sac.log_path = str(log_dir / "sac_metrics.jsonl")
-    config.td3.log_path = str(log_dir / "td3_metrics.jsonl")
-
-    # Snapshot the resolved config into the run dir for reproducibility.
-    config.to_yaml(log_dir / "config_snapshot.yaml")
-
-    # For benchmarks: disable plateau-based early stopping unconditionally.
-    # We only want to stop early when the env is actually solved (target
-    # reached), not when learning plateaus — a plateau might just be a
-    # temporary stall. Setting plateau_patience very high makes plateau
-    # unreachable while leaving target_patience at its configured value so
-    # the benchmark can still stop early when the env is solved.
-    for algo_cfg in (config.ppo, config.sac, config.td3):
-        algo_cfg.plateau_patience = 1_000_000
-
-    print("=" * 60)
-    print("  Apple MLX Reinforcement Learning Suite (macOS Optimized)")
-    print(f"  Logs: {log_dir}")
-    print("=" * 60)
+    # Disable plateau early stopping — only stop on target
+    config = replace(
+        config,
+        ppo=replace(config.ppo, plateau_patience=1_000_000),
+        sac=replace(config.sac, plateau_patience=1_000_000),
+        td3=replace(config.td3, plateau_patience=1_000_000),
+    )
 
     results = {}
 
-    # 1. PPO Benchmark
-    print("\n--- Running PPO on CartPole ---")
+    # 1. PPO
+    print(f"\n--- PPO on CartPole (seed={seed}, n_envs={config.ppo.n_envs}) ---")
     start = time.perf_counter()
-    _, ppo_metrics = train_ppo(config.ppo)
+    _, ppo_metrics = train_ppo_vectorized(config.ppo)
     ppo_time = time.perf_counter() - start
     ppo_epochs_run = len(ppo_metrics)
     ppo_steps = ppo_epochs_run * config.ppo.steps_per_epoch
@@ -107,10 +78,10 @@ def run_benchmarks(
         "best_eval": ppo_best_eval, "metrics_history": ppo_metrics,
     }
 
-    # 2. SAC Benchmark
-    print("\n--- Running SAC on Pendulum ---")
+    # 2. SAC
+    print(f"\n--- SAC on Pendulum (seed={seed}, n_envs={config.sac.n_envs}, compile={config.sac.compile_updates}) ---")
     start = time.perf_counter()
-    _, sac_metrics = train_sac(config.sac)
+    _, sac_metrics = train_sac_vectorized(config.sac)
     sac_time = time.perf_counter() - start
     sac_steps_run = sac_metrics[-1].get("step", config.sac.total_steps) if sac_metrics else 0
     sac_sps = sac_steps_run / sac_time if sac_time > 0 else 0
@@ -126,10 +97,10 @@ def run_benchmarks(
         "metrics_history": sac_metrics,
     }
 
-    # 3. TD3 Benchmark
-    print("\n--- Running TD3 on Pendulum ---")
+    # 3. TD3
+    print(f"\n--- TD3 on Pendulum (seed={seed}, n_envs={config.td3.n_envs}, compile={config.td3.compile_updates}) ---")
     start = time.perf_counter()
-    _, td3_metrics = train_td3(config.td3)
+    _, td3_metrics = train_td3_vectorized(config.td3)
     td3_time = time.perf_counter() - start
     td3_steps_run = td3_metrics[-1].get("step", config.td3.total_steps) if td3_metrics else 0
     td3_sps = td3_steps_run / td3_time if td3_time > 0 else 0
@@ -145,20 +116,126 @@ def run_benchmarks(
         "metrics_history": td3_metrics,
     }
 
-    # Final summary table
-    print("\n" + "=" * 80)
-    print("  PERFORMANCE SUMMARY TABLE")
-    print("=" * 80)
-    print(f"{'Algorithm':<8} | {'Environment':<10} | {'Time':>8} | {'Steps':>8} | {'Best Eval':>10} | {'Solved':>8} | {'SPS':>8}")
-    print("-" * 80)
-    for name, env_name, r in [("PPO", "CartPole", "ppo"), ("SAC", "Pendulum", "sac"), ("TD3", "Pendulum", "td3")]:
-        res = results[r]
-        solved_str = "YES" if res["solved"] else "no"
-        print(f"{name:<8} | {env_name:<10} | {res['time']:>7.2f}s | {res['steps']:>8} | {res['best_eval']:>10.1f} | {solved_str:>8} | {res['sps']:>8.0f}")
-    print("=" * 80)
-
-    results["run_dir"] = str(log_dir)
     return results
+
+
+def run_benchmarks(
+    config: RLConfig | str | Path | None = None,
+    log_dir: str | Path | None = None,
+    seeds: list[int] | None = None,
+    n_envs: int | None = None,
+    compile_updates: bool | None = None,
+) -> dict:
+    """Run PPO, SAC, and TD3 benchmarks and print a summary table.
+
+    Parameters
+    ----------
+    config : RLConfig | str | Path | None
+        Either an ``RLConfig`` instance, a path to a YAML file, or ``None``
+        (uses defaults).
+    log_dir : str | Path | None
+        Where to write JSONL metrics. If ``None``, a timestamped directory
+        under ``<repo_root>/logs/`` is created automatically.
+    seeds : list[int] | None
+        Seeds to run. If ``None``, uses the seed from config (single run).
+    n_envs : int | None
+        Override n_envs for all algorithms. If ``None``, uses config values.
+    compile_updates : bool | None
+        Override compile_updates for all algorithms. If ``None``, uses config.
+
+    Returns
+    -------
+    dict
+        ``{"seeds": {seed: {"ppo": ..., "sac": ..., "td3": ...}}, "summary": ...}``
+        Also includes ``"run_dir"`` with the log directory path.
+    """
+    if config is None:
+        config = RLConfig()
+    elif isinstance(config, (str, Path)):
+        config = RLConfig.from_yaml(config)
+
+    # Apply n_envs / compile_updates overrides
+    if n_envs is not None or compile_updates is not None:
+        overrides = {}
+        if n_envs is not None:
+            overrides["n_envs"] = n_envs
+        if compile_updates is not None:
+            overrides["compile_updates"] = compile_updates
+        config = replace(
+            config,
+            ppo=replace(config.ppo, **overrides),
+            sac=replace(config.sac, **overrides),
+            td3=replace(config.td3, **overrides),
+        )
+
+    if seeds is None:
+        seeds = [config.ppo.seed if config.ppo.seed is not None else 42]
+
+    # Always log — auto-create timestamped dir if none provided.
+    if log_dir is None:
+        log_dir = _default_log_dir()
+    log_dir = Path(log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    config.ppo.log_path = str(log_dir / "ppo_metrics.jsonl")
+    config.sac.log_path = str(log_dir / "sac_metrics.jsonl")
+    config.td3.log_path = str(log_dir / "td3_metrics.jsonl")
+
+    # Snapshot the resolved config into the run dir for reproducibility.
+    config.to_yaml(log_dir / "config_snapshot.yaml")
+
+    print("=" * 60)
+    print("  Apple MLX Reinforcement Learning Suite (macOS Optimized)")
+    print(f"  Seeds: {seeds}")
+    print(f"  PPO:  n_envs={config.ppo.n_envs}, compile={config.ppo.compile_updates}")
+    print(f"  SAC:  n_envs={config.sac.n_envs}, compile={config.sac.compile_updates}")
+    print(f"  TD3:  n_envs={config.td3.n_envs}, compile={config.td3.compile_updates}")
+    print(f"  Logs: {log_dir}")
+    print("=" * 60)
+
+    all_results = {}
+    for seed in seeds:
+        print(f"\n{'='*60}")
+        print(f"  SEED {seed}")
+        print(f"{'='*60}")
+        all_results[seed] = _run_single_seed(config, seed)
+
+    # Multi-seed summary table
+    print("\n" + "=" * 90)
+    print("  PERFORMANCE SUMMARY TABLE")
+    print("=" * 90)
+    if len(seeds) > 1:
+        print(f"{'Algo':<6} | {'Env':<10} | {'Seed':>5} | {'Time':>8} | {'Steps':>8} | {'Best Eval':>10} | {'Solved':>8} | {'SPS':>8}")
+        print("-" * 90)
+        for seed in seeds:
+            for name, env_name, r in [("PPO", "CartPole", "ppo"), ("SAC", "Pendulum", "sac"), ("TD3", "Pendulum", "td3")]:
+                res = all_results[seed][r]
+                solved_str = "YES" if res["solved"] else "no"
+                print(f"{name:<6} | {env_name:<10} | {seed:>5} | {res['time']:>7.2f}s | {res['steps']:>8} | {res['best_eval']:>10.1f} | {solved_str:>8} | {res['sps']:>8.0f}")
+            print("-" * 90)
+
+        # Aggregate stats
+        print(f"\n  Aggregate (n={len(seeds)} seeds):")
+        print(f"{'Algo':<6} | {'Env':<10} | {'Solved':>8} | {'Best Mean':>10} | {'Best Std':>10} | {'Time Mean':>10}")
+        print("-" * 70)
+        for name, env_name, r in [("PPO", "CartPole", "ppo"), ("SAC", "Pendulum", "sac"), ("TD3", "Pendulum", "td3")]:
+            solved_count = sum(1 for s in seeds if all_results[s][r]["solved"])
+            best_evals = [all_results[s][r]["best_eval"] for s in seeds]
+            times = [all_results[s][r]["time"] for s in seeds]
+            best_mean = sum(best_evals) / len(best_evals)
+            best_std = (sum((x - best_mean) ** 2 for x in best_evals) / len(best_evals)) ** 0.5
+            time_mean = sum(times) / len(times)
+            print(f"{name:<6} | {env_name:<10} | {solved_count}/{len(seeds):>5} | {best_mean:>10.1f} | {best_std:>10.1f} | {time_mean:>9.1f}s")
+    else:
+        print(f"{'Algo':<6} | {'Env':<10} | {'Time':>8} | {'Steps':>8} | {'Best Eval':>10} | {'Solved':>8} | {'SPS':>8}")
+        print("-" * 90)
+        seed = seeds[0]
+        for name, env_name, r in [("PPO", "CartPole", "ppo"), ("SAC", "Pendulum", "sac"), ("TD3", "Pendulum", "td3")]:
+            res = all_results[seed][r]
+            solved_str = "YES" if res["solved"] else "no"
+            print(f"{name:<6} | {env_name:<10} | {res['time']:>7.2f}s | {res['steps']:>8} | {res['best_eval']:>10.1f} | {solved_str:>8} | {res['sps']:>8.0f}")
+    print("=" * 90)
+
+    return {"seeds": all_results, "run_dir": str(log_dir)}
 
 
 def main():
@@ -174,9 +251,27 @@ def main():
         help="Directory to write JSONL metrics. If omitted, auto-creates "
              "<repo_root>/logs/run_<timestamp>/.",
     )
+    parser.add_argument(
+        "--seeds", "-s", type=int, nargs="+", default=None,
+        help="Seeds to run (default: single run with config seed).",
+    )
+    parser.add_argument(
+        "--n-envs", "-n", type=int, default=None,
+        help="Override n_envs for all algorithms.",
+    )
+    parser.add_argument(
+        "--compile", action="store_true", default=None,
+        help="Enable mx.compile for update paths.",
+    )
     args = parser.parse_args()
 
-    run_benchmarks(config=args.config, log_dir=args.log_dir)
+    run_benchmarks(
+        config=args.config,
+        log_dir=args.log_dir,
+        seeds=args.seeds,
+        n_envs=args.n_envs,
+        compile_updates=args.compile,
+    )
 
 
 if __name__ == "__main__":

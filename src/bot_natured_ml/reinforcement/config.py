@@ -32,8 +32,9 @@ class PPOConfig:
 
     # Training
     epochs: int = 200
-    steps_per_epoch: int = 512
+    steps_per_epoch: int = 512  # total across all envs (divided by n_envs per env)
     sgd_epochs: int = 4
+    num_minibatches: int = 4  # rollout batch split into this many minibatches per SGD epoch
     learning_rate: float = 3e-3
     clip_eps: float = 0.2
     gamma: float = 0.99
