@@ -14,10 +14,13 @@ Reinforcement learning algorithms implemented from scratch in [Apple MLX](https:
 
 - **Pure MLX** — all network forward/backward passes, gradient clipping, and optimizer steps use MLX native ops. No PyTorch or TensorFlow dependency.
 - **Pure-MLX environments** — CartPole and Pendulum implemented from scratch in MLX, no Gymnasium dependency.
+- **Vectorized environments** — native MLX vectorized envs with per-env auto-reset, independent RNG, and no Python-loop overhead. PPO uses 64 parallel envs; SAC/TD3 use 64 parallel envs with replay buffer.
+- **mx.compile acceleration** — SAC and TD3 update paths compiled with `mx.compile` for 1.7-2.0x speedup. PPO rollout-bound, so compile is disabled by default.
 - **YAML-driven config** — all hyperparameters configurable via `configs/rl.yaml` or overridden per-run.
 - **Rich metrics** — 12+ diagnostic metrics per algorithm (policy loss, value loss, entropy, KL, clip fraction, explained variance, grad norms, SPS, Q-losses, alpha, twin-Q diff, etc.) logged to JSONL.
 - **Early stopping** — target-based (env solved) and plateau-based early stopping, configurable per algorithm.
-- **Benchmark runner** — unified CLI that runs all three algorithms, writes timestamped JSONL logs, and prints a summary table.
+- **Multi-seed benchmarking** — `--seeds` CLI option runs all algorithms across multiple seeds with aggregate statistics.
+- **PPO stability** — orthogonal weight initialization, minibatching, value loss clipping, and per-minibatch advantage normalization, matching CleanRL/PureJaxRL reference implementations.
 
 ## Installation
 
@@ -33,11 +36,17 @@ Dependencies: `mlx>=0.32`, `pyyaml>=6.0`
 ### Run the benchmark suite
 
 ```bash
-# Default config (200 PPO epochs, 10k SAC/TD3 steps)
+# Default config
 python -m bot_natured_ml.reinforcement.benchmark
 
-# Custom config
+# Solve config (tuned hyperparameters, vectorized envs)
 python -m bot_natured_ml.reinforcement.benchmark -c configs/rl_solve.yaml
+
+# Multi-seed run with aggregate statistics
+python -m bot_natured_ml.reinforcement.benchmark -c configs/rl_solve.yaml -s 42 123 7
+
+# Override n_envs and compile for all algorithms
+python -m bot_natured_ml.reinforcement.benchmark -c configs/rl_solve.yaml -n 64 --compile
 
 # Logs auto-written to logs/run_<timestamp>/
 ```
@@ -45,16 +54,22 @@ python -m bot_natured_ml.reinforcement.benchmark -c configs/rl_solve.yaml
 ### Train a single algorithm
 
 ```python
-from bot_natured_ml.reinforcement import train_ppo, train_sac, train_td3
+from bot_natured_ml.reinforcement import train_ppo_vectorized, train_sac_vectorized, train_td3_vectorized
 
-# PPO on CartPole
-model, metrics = train_ppo(epochs=200, learning_rate=0.003, seed=42)
+# PPO on CartPole (vectorized, 64 envs)
+model, metrics = train_ppo_vectorized(
+    epochs=800, steps_per_epoch=8192, n_envs=64, learning_rate=0.0002, seed=42
+)
 
-# SAC on Pendulum
-actor, metrics = train_sac(total_steps=10000, seed=42)
+# SAC on Pendulum (vectorized, 64 envs, compiled updates)
+actor, metrics = train_sac_vectorized(
+    total_steps=30000, n_envs=64, compile_updates=True, seed=42
+)
 
-# TD3 on Pendulum
-actor, metrics = train_td3(total_steps=10000, seed=42)
+# TD3 on Pendulum (vectorized, 64 envs, compiled updates)
+actor, metrics = train_td3_vectorized(
+    total_steps=30000, n_envs=64, compile_updates=True, seed=42
+)
 ```
 
 ### Use the config system
@@ -63,15 +78,28 @@ actor, metrics = train_td3(total_steps=10000, seed=42)
 from bot_natured_ml.reinforcement import RLConfig
 
 # Load from YAML
-cfg = RLConfig.from_yaml("configs/rl.yaml")
+cfg = RLConfig.from_yaml("configs/rl_solve.yaml")
 
 # Override specific fields
 cfg.ppo.epochs = 500
 cfg.sac.total_steps = 20000
 
-# Train with config
-model, metrics = train_ppo(cfg.ppo)
+# Train with config (vectorized)
+from bot_natured_ml.reinforcement import train_ppo_vectorized
+model, metrics = train_ppo_vectorized(cfg.ppo)
 ```
+
+## Benchmark Results
+
+3 seeds (42, 123, 7) with `configs/rl_solve.yaml`:
+
+| Algorithm | Environment | Solved | Best Eval (mean) | Time (mean) |
+|-----------|-------------|--------|------------------|-------------|
+| PPO | CartPole | 3/3 | 500.0 | ~68s |
+| SAC | Pendulum | 3/3 | -125.5 | ~21s |
+| TD3 | Pendulum | 3/3 | -137.1 | ~16s |
+
+All algorithms solve their canonical environments reliably across seeds. PPO uses 64 parallel envs with 128 steps/env (8192 steps/epoch) for GAE quality. SAC/TD3 use 64 parallel envs with `mx.compile` for 1.7-2.0x update speedup.
 
 ## Project Structure
 
@@ -83,13 +111,13 @@ bot_natured_ml/
 ├── src/bot_natured_ml/
 │   └── reinforcement/
 │       ├── algos/
-│       │   ├── ppo.py     # Proximal Policy Optimization
-│       │   ├── sac.py     # Soft Actor-Critic
-│       │   └── td3.py     # Twin Delayed DDPG
+│       │   ├── ppo.py     # Proximal Policy Optimization (vectorized)
+│       │   ├── sac.py     # Soft Actor-Critic (vectorized)
+│       │   └── td3.py     # Twin Delayed DDPG (vectorized)
 │       ├── envs/
-│       │   ├── cartpole.py
-│       │   └── pendulum.py
-│       ├── benchmark.py   # Unified benchmark runner
+│       │   ├── cartpole_vector.py
+│       │   └── pendulum_vector.py
+│       ├── benchmark.py   # Unified benchmark runner (multi-seed)
 │       ├── common.py      # Replay buffer, soft update, FPS, metrics, grad utils
 │       └── config.py      # Type-safe dataclass configs
 ├── tests/
@@ -106,7 +134,7 @@ Each algorithm logs diagnostic metrics to JSONL. Example PPO metrics per epoch:
 | `eval_mean_return` | Mean return over eval episodes (greedy policy) |
 | `eval_mean_length` | Mean episode length over eval episodes |
 | `policy_loss` | PPO clipped surrogate loss |
-| `value_loss` | MSE between predicted and actual returns |
+| `value_loss` | Clipped value loss (max of clipped/unclipped MSE) |
 | `policy_entropy` | Policy distribution entropy |
 | `approx_kl` | Approximate KL divergence between old and new policy |
 | `clip_fraction` | Fraction of ratios outside clip range |
@@ -128,26 +156,34 @@ Key fields per algorithm:
 
 ```yaml
 ppo:
-  epochs: 200
-  steps_per_epoch: 512
-  learning_rate: 0.003
-  lr_schedule: constant    # constant | linear | cosine
+  epochs: 800
+  steps_per_epoch: 8192      # total across all envs
+  n_envs: 64                 # parallel envs (steps_per_env = steps_per_epoch / n_envs)
+  sgd_epochs: 4
+  num_minibatches: 4         # 16 gradient steps per rollout
+  learning_rate: 0.0002
+  lr_schedule: linear
   max_grad_norm: 0.5
-  eval_interval: 10
-  target_return: null      # set to enable early stopping
-  patience: 3
+  compile_updates: false     # rollout-bound, no benefit
+  eval_interval: 20
+  target_return: 475
 
 sac:
-  total_steps: 10000
+  total_steps: 30000
   batch_size: 64
+  n_envs: 64
+  compile_updates: true      # 2.0x update speedup
   learnable_alpha: true
   alpha_lr: 0.0003
-  target_entropy: null     # defaults to -act_dim
+  target_entropy: null       # defaults to -act_dim
   max_grad_norm_actor: 1.0
   max_grad_norm_critic: 1.0
 
 td3:
-  total_steps: 10000
+  total_steps: 30000
+  batch_size: 64
+  n_envs: 64
+  compile_updates: true      # 1.7x update speedup
   policy_delay: 2
   policy_noise: 0.2
   noise_clip: 0.5
@@ -160,7 +196,7 @@ td3:
 pytest tests/ -v
 ```
 
-Tests cover: environments (shapes, termination, truncation, horizon), replay buffer, soft update, config loading/roundtrip, FPS tracker, metrics logger, gradient helpers, early stopper, network outputs, and training smoke tests for all three algorithms.
+Tests cover: environments (shapes, termination, truncation, horizon), replay buffer, soft update, config loading/roundtrip, FPS tracker, metrics logger, gradient helpers, early stopper, network outputs, vectorized training smoke tests across n_envs ∈ {1, 2, 8, 64}, compiled update paths, and training smoke tests for all three algorithms.
 
 ## Requirements
 
