@@ -1,4 +1,4 @@
-"""Unified benchmark runner for the MLX RL suite.
+"""Correctness benchmark — verifies PPO/SAC/TD3 solve their canonical envs.
 
 Driven by a YAML config file (default: ``configs/rl.yaml``). Each algorithm's
 hyperparameters are read from the config, so the benchmark always reflects the
@@ -12,6 +12,9 @@ reliability.
 Each algorithm returns ``(model, metrics_history)`` where ``metrics_history``
 is a list of per-interval diagnostic dicts. The benchmark collects these and
 writes them to a timestamped run directory under ``<repo_root>/logs/``.
+
+The ``--smoke`` flag shrinks training budgets for fast CI runs (no target
+stopping, just verifies the pipeline runs end-to-end with finite metrics).
 """
 
 import datetime
@@ -19,15 +22,15 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from .config import RLConfig
-from .algos.ppo import train_ppo_vectorized
-from .algos.sac import train_sac_vectorized
-from .algos.td3 import train_td3_vectorized
+from bot_natured_ml.reinforcement.config import RLConfig
+from bot_natured_ml.reinforcement.algos.ppo import train_ppo_vectorized
+from bot_natured_ml.reinforcement.algos.sac import train_sac_vectorized
+from bot_natured_ml.reinforcement.algos.td3 import train_td3_vectorized
 
 
 # repo_root is the directory containing pyproject.toml / configs / src / tests.
-# This file lives at repo_root/src/bot_natured_ml/reinforcement/benchmark.py.
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+# This file lives at repo_root/benches/solve.py.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _default_log_dir() -> Path:
@@ -36,6 +39,37 @@ def _default_log_dir() -> Path:
     run_dir = _REPO_ROOT / "logs" / f"run_{ts}"
     run_dir.mkdir(parents=True, exist_ok=True)
     return run_dir
+
+
+def _apply_smoke_overrides(config: RLConfig) -> RLConfig:
+    """Shrink training budgets for fast CI smoke runs (no target stopping)."""
+    return replace(
+        config,
+        ppo=replace(
+            config.ppo,
+            epochs=2,
+            steps_per_epoch=512,
+            eval_interval=1,
+            target_return=None,
+            plateau_patience=1_000_000,
+        ),
+        sac=replace(
+            config.sac,
+            total_steps=500,
+            eval_interval=200,
+            warmup_steps=50,
+            target_return=None,
+            plateau_patience=1_000_000,
+        ),
+        td3=replace(
+            config.td3,
+            total_steps=500,
+            eval_interval=200,
+            warmup_steps=50,
+            target_return=None,
+            plateau_patience=1_000_000,
+        ),
+    )
 
 
 def _run_single_seed(config: RLConfig, seed: int) -> dict:
@@ -125,6 +159,7 @@ def run_benchmarks(
     seeds: list[int] | None = None,
     n_envs: int | None = None,
     compile_updates: bool | None = None,
+    smoke: bool = False,
 ) -> dict:
     """Run PPO, SAC, and TD3 benchmarks and print a summary table.
 
@@ -142,6 +177,9 @@ def run_benchmarks(
         Override n_envs for all algorithms. If ``None``, uses config values.
     compile_updates : bool | None
         Override compile_updates for all algorithms. If ``None``, uses config.
+    smoke : bool
+        If ``True``, shrink training budgets for fast CI runs (no target
+        stopping — just verifies the pipeline runs end-to-end).
 
     Returns
     -------
@@ -153,6 +191,10 @@ def run_benchmarks(
         config = RLConfig()
     elif isinstance(config, (str, Path)):
         config = RLConfig.from_yaml(config)
+
+    # Apply smoke overrides (tiny budgets, no target stopping)
+    if smoke:
+        config = _apply_smoke_overrides(config)
 
     # Apply n_envs / compile_updates overrides
     if n_envs is not None or compile_updates is not None:
@@ -183,8 +225,9 @@ def run_benchmarks(
     # Snapshot the resolved config into the run dir for reproducibility.
     config.to_yaml(log_dir / "config_snapshot.yaml")
 
+    mode = "SMOKE" if smoke else "SOLVE"
     print("=" * 60)
-    print("  Apple MLX Reinforcement Learning Suite (macOS Optimized)")
+    print(f"  Apple MLX Reinforcement Learning Suite ({mode})")
     print(f"  Seeds: {seeds}")
     print(f"  PPO:  n_envs={config.ppo.n_envs}, compile={config.ppo.compile_updates}")
     print(f"  SAC:  n_envs={config.sac.n_envs}, compile={config.sac.compile_updates}")
@@ -241,7 +284,7 @@ def run_benchmarks(
 def main():
     import argparse
 
-    parser = argparse.ArgumentParser(description="Run the MLX RL benchmark suite.")
+    parser = argparse.ArgumentParser(description="Run the MLX RL solve benchmark suite.")
     parser.add_argument(
         "--config", "-c", type=str, default=None,
         help="Path to a YAML config file (default: built-in defaults).",
@@ -263,6 +306,10 @@ def main():
         "--compile", action="store_true", default=None,
         help="Enable mx.compile for update paths.",
     )
+    parser.add_argument(
+        "--smoke", action="store_true", default=False,
+        help="Shrink training budgets for fast CI runs (no target stopping).",
+    )
     args = parser.parse_args()
 
     run_benchmarks(
@@ -271,6 +318,7 @@ def main():
         seeds=args.seeds,
         n_envs=args.n_envs,
         compile_updates=args.compile,
+        smoke=args.smoke,
     )
 
 

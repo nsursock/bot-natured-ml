@@ -93,6 +93,12 @@ class SACConfig:
     seed: Optional[int] = None
     n_envs: int = 1  # 1 = scalar env (backward compat); >1 = vectorized
 
+    # Gradient updates per iteration. None = n_envs (1:1 UTD ratio, original
+    # behavior). Set to 1 for standard vectorized off-policy (1 update per
+    # N env steps collected) — this decouples update count from n_envs so
+    # total SPS scales with parallelism instead of being update-bound.
+    gradient_steps: Optional[int] = None
+
     # JIT compile loss/gradient functions for faster updates
     compile_updates: bool = False
 
@@ -143,6 +149,12 @@ class TD3Config:
     log_interval: int = 2000
     seed: Optional[int] = None
     n_envs: int = 1  # 1 = scalar env (backward compat); >1 = vectorized
+
+    # Gradient updates per iteration. None = n_envs (1:1 UTD ratio, original
+    # behavior). Set to 1 for standard vectorized off-policy (1 update per
+    # N env steps collected) — this decouples update count from n_envs so
+    # total SPS scales with parallelism instead of being update-bound.
+    gradient_steps: Optional[int] = None
 
     # JIT compile loss/gradient functions for faster updates
     compile_updates: bool = False

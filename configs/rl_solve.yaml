@@ -9,6 +9,14 @@
 # Vectorization: PPO uses n_envs=64 with 8192 steps/epoch (128 steps/env,
 #   enough for GAE on CartPole's 500-step episodes).
 # SAC/TD3 use n_envs=64 with mx.compile (off-policy, no temporal dependency).
+#
+# gradient_steps (SAC/TD3 only): controls update-to-data ratio.
+#   null  = n_envs updates per iteration (1:1 UTD, original behavior, fastest
+#           wall-clock at n_envs=64 but SPS flatlines as n_envs grows).
+#   1     = 1 update per iteration (1:N UTD, standard vectorized off-policy).
+#           SPS scales linearly with n_envs. Requires total_steps *= n_envs
+#           to maintain the same gradient-update count. Use for large n_envs
+#           where 1:1 UTD would be update-bound.
 
 ppo:
   epochs: 800
@@ -54,6 +62,7 @@ sac:
   seed: 42
   n_envs: 64
   compile_updates: true
+  gradient_steps: null      # null=1:1 UTD (fastest at n_envs=64); 1=scales with n_envs
   learnable_alpha: true
   alpha_lr: 0.0003
   target_entropy: null
@@ -88,6 +97,7 @@ td3:
   seed: 42
   n_envs: 64
   compile_updates: true
+  gradient_steps: null      # null=1:1 UTD (fastest at n_envs=64); 1=scales with n_envs
   max_grad_norm_actor: 1.0
   max_grad_norm_critic: 1.0
   eval_interval: 2000

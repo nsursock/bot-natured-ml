@@ -36,7 +36,6 @@ from .algos import (
     train_td3,
     train_td3_vectorized,
 )
-from .benchmark import run_benchmarks
 
 __all__ = [
     # Common
@@ -72,5 +71,4 @@ __all__ = [
     "train_sac_vectorized",
     "train_td3",
     "train_td3_vectorized",
-    "run_benchmarks",
 ]

@@ -348,9 +348,12 @@ def train_td3_vectorized(config: TD3Config | None = None, **overrides) -> tuple:
 
     Uses :class:`PendulumVectorEnv` with ``config.n_envs`` parallel envs.
     Each iteration steps all N envs and inserts N transitions via
-    ``add_batch()``. Gradient updates maintain the same 1:1 update-to-step
-    ratio as scalar (N updates per iteration). Delayed actor updates and
-    target network soft updates follow the same ``policy_delay`` schedule.
+    ``add_batch()``. The number of gradient updates per iteration is
+    controlled by ``config.gradient_steps`` (default: ``n_envs`` for 1:1
+    UTD ratio; set to 1 for standard vectorized off-policy where total
+    SPS scales with n_envs instead of being update-bound). Delayed actor
+    updates and target network soft updates follow the same
+    ``policy_delay`` schedule.
 
     Preserves all TD3 correctness behavior:
     - terminated-only done flag for Q-target bootstrapping
@@ -371,6 +374,7 @@ def train_td3_vectorized(config: TD3Config | None = None, **overrides) -> tuple:
 
     assert config.n_envs > 0, "n_envs must be > 0"
     n_envs = config.n_envs
+    grad_steps = config.gradient_steps if config.gradient_steps is not None else n_envs
 
     if config.seed is not None:
         mx.random.seed(config.seed)
@@ -444,6 +448,7 @@ def train_td3_vectorized(config: TD3Config | None = None, **overrides) -> tuple:
 
     total_env_steps = 0
     iteration = 0
+    update_count = 0  # tracks gradient updates for policy_delay scheduling
 
     while total_env_steps < config.total_steps:
         iteration += 1
@@ -476,14 +481,15 @@ def train_td3_vectorized(config: TD3Config | None = None, **overrides) -> tuple:
         total_env_steps += n_envs
         fps.end("rollout", n_envs, next_obs, next_state)
 
-        # --- Update (N updates per iteration to maintain 1:1 ratio) ---
+        # --- Update (grad_steps updates per iteration) ---
         if buffer.size >= config.batch_size:
             fps.begin("update")
-            for _ in range(n_envs):
+            for _ in range(grad_steps):
+                update_count += 1
                 o, a, r, no, d = buffer.sample(config.batch_size)
 
                 if config.compile_updates:
-                    do_actor = (total_env_steps % config.policy_delay < n_envs)
+                    do_actor = (update_count % config.policy_delay == 0)
                     if do_actor:
                         c_loss, c_norm, a_norm = _compiled_critic_actor(o, a, r, no, d)
                         mx.eval(c_loss, c_norm, a_norm, _state)
@@ -503,7 +509,7 @@ def train_td3_vectorized(config: TD3Config | None = None, **overrides) -> tuple:
                     critic_opt.update(critic, c_grads)
 
                     # 2. Delayed actor + target update
-                    if total_env_steps % config.policy_delay < n_envs:
+                    if update_count % config.policy_delay == 0:
                         a_loss, a_grads = a_grad_fn(actor, critic, o)
                         a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
                         last_a_grad_norm = float(a_pre_clip_norm.item())
@@ -514,7 +520,7 @@ def train_td3_vectorized(config: TD3Config | None = None, **overrides) -> tuple:
 
                     mx.eval(actor.parameters(), critic.parameters(), target_critic.parameters())
 
-            fps.end("update", n_envs)
+            fps.end("update", grad_steps)
 
         # --- Logging ---
         if total_env_steps % config.log_interval < n_envs or total_env_steps >= config.total_steps:
@@ -530,7 +536,7 @@ def train_td3_vectorized(config: TD3Config | None = None, **overrides) -> tuple:
                 metrics.update(am)
                 metrics["critic_grad_norm"] = last_c_grad_norm
 
-                if total_env_steps % config.policy_delay < n_envs:
+                if update_count % config.policy_delay == 0:
                     metrics["actor_grad_norm"] = last_a_grad_norm
 
             metrics["exploration_noise_std"] = config.exploration_noise

@@ -15,6 +15,7 @@ Reinforcement learning algorithms implemented from scratch in [Apple MLX](https:
 - **Pure MLX** — all network forward/backward passes, gradient clipping, and optimizer steps use MLX native ops. No PyTorch or TensorFlow dependency.
 - **Pure-MLX environments** — CartPole and Pendulum implemented from scratch in MLX, no Gymnasium dependency.
 - **Vectorized environments** — native MLX vectorized envs with per-env auto-reset, independent RNG, and no Python-loop overhead. PPO uses 64 parallel envs; SAC/TD3 use 64 parallel envs with replay buffer.
+- **Configurable update-to-data ratio** — SAC/TD3 `gradient_steps` field decouples gradient updates from `n_envs`. Default (`null`) maintains 1:1 UTD (fastest wall-clock at n_envs=64). Set to `1` for standard vectorized off-policy (1:N UTD) — SPS scales linearly with n_envs instead of flatlining.
 - **mx.compile acceleration** — SAC and TD3 update paths compiled with `mx.compile` for 1.7-2.0x speedup. PPO rollout-bound, so compile is disabled by default.
 - **YAML-driven config** — all hyperparameters configurable via `configs/rl.yaml` or overridden per-run.
 - **Rich metrics** — 12+ diagnostic metrics per algorithm (policy loss, value loss, entropy, KL, clip fraction, explained variance, grad norms, SPS, Q-losses, alpha, twin-Q diff, etc.) logged to JSONL.
@@ -36,19 +37,40 @@ Dependencies: `mlx>=0.32`, `pyyaml>=6.0`
 ### Run the benchmark suite
 
 ```bash
-# Default config
-python -m bot_natured_ml.reinforcement.benchmark
-
-# Solve config (tuned hyperparameters, vectorized envs)
-python -m bot_natured_ml.reinforcement.benchmark -c configs/rl_solve.yaml
+# Solve benchmark — verifies PPO/SAC/TD3 solve their canonical envs
+python -m benches.solve -c configs/rl_solve.yaml
 
 # Multi-seed run with aggregate statistics
-python -m bot_natured_ml.reinforcement.benchmark -c configs/rl_solve.yaml -s 42 123 7
+python -m benches.solve -c configs/rl_solve.yaml -s 42 123 7
 
 # Override n_envs and compile for all algorithms
-python -m bot_natured_ml.reinforcement.benchmark -c configs/rl_solve.yaml -n 64 --compile
+python -m benches.solve -c configs/rl_solve.yaml -n 64 --compile
+
+# Smoke run — tiny budgets for fast CI (no target stopping)
+python -m benches.solve --smoke
 
 # Logs auto-written to logs/run_<timestamp>/
+```
+
+### Run the scale benchmark
+
+Sweeps `n_envs` (doubling each step) and measures env throughput, training
+throughput, peak memory (MLX + RSS), and CPU/GPU die temperature (`smctemp`).
+
+```bash
+# Sweep 1 → 512 envs, all algorithms
+python -m benches.scale --min-envs 1 --max-envs 512
+
+# Limit to 7 doublings from min, specific algorithms
+python -m benches.scale --min-envs 1 --doublings 7 --algos ppo sac
+
+# Custom env-step count for env-only throughput
+python -m benches.scale --min-envs 1 --max-envs 256 --env-steps 20000
+
+# SAC/TD3 with gradient_steps=1 (scales with n_envs) and compiled updates
+python -m benches.scale --min-envs 64 --max-envs 4096 --algos sac td3 --gradient-steps 1 --compile
+
+# Logs auto-written to logs/scale_<timestamp>/
 ```
 
 ### Train a single algorithm
@@ -105,6 +127,9 @@ All algorithms solve their canonical environments reliably across seeds. PPO use
 
 ```
 bot_natured_ml/
+├── benches/
+│   ├── solve.py           # Correctness benchmark — verifies algos solve their envs
+│   └── scale.py           # Scale benchmark — n_envs sweep, throughput/memory/temp
 ├── configs/
 │   ├── rl.yaml            # Default hyperparameters
 │   └── rl_solve.yaml      # Tuned config for solving each env
@@ -117,7 +142,6 @@ bot_natured_ml/
 │       ├── envs/
 │       │   ├── cartpole_vector.py
 │       │   └── pendulum_vector.py
-│       ├── benchmark.py   # Unified benchmark runner (multi-seed)
 │       ├── common.py      # Replay buffer, soft update, FPS, metrics, grad utils
 │       └── config.py      # Type-safe dataclass configs
 ├── tests/
@@ -173,6 +197,7 @@ sac:
   batch_size: 64
   n_envs: 64
   compile_updates: true      # 2.0x update speedup
+  gradient_steps: null       # null=1:1 UTD (default); 1=scales SPS with n_envs
   learnable_alpha: true
   alpha_lr: 0.0003
   target_entropy: null       # defaults to -act_dim
@@ -184,6 +209,7 @@ td3:
   batch_size: 64
   n_envs: 64
   compile_updates: true      # 1.7x update speedup
+  gradient_steps: null       # null=1:1 UTD (default); 1=scales SPS with n_envs
   policy_delay: 2
   policy_noise: 0.2
   noise_clip: 0.5
