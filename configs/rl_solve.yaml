@@ -1,10 +1,10 @@
 # Tuned config aimed at *solving* each environment:
 #   PPO  -> CartPole  (target: 475+ for 3 consecutive evals)
-#   SAC  -> Pendulum  (target: -50+ for 3 consecutive evals)
-#   TD3  -> Pendulum  (target: -50+ for 3 consecutive evals)
+#   SAC  -> Pendulum  (target: >= -200 for 3 consecutive evals)
+#   TD3  -> Pendulum  (target: >= -200 for 3 consecutive evals)
 #
-# PPO hits 500 but is unstable (collapses to 0 between peaks). Lower LR +
-# more epochs to stabilize. SAC/TD3 need 20k steps to reach -50.
+# Pendulum solve criterion: eval_mean_return >= -200 (Gymnasium standard).
+# SAC/TD3 need 20-30k steps to reliably reach -200.
 
 ppo:
   epochs: 800
@@ -31,7 +31,7 @@ ppo:
   log_path: null
 
 sac:
-  total_steps: 20000
+  total_steps: 30000
   batch_size: 64
   alpha: 0.2
   learning_rate: 0.001
@@ -53,14 +53,14 @@ sac:
   eval_interval: 2000
   eval_episodes: 10
   max_steps: 200
-  target_return: -50
+  target_return: -200
   target_patience: 3
   plateau_patience: 10
-  min_delta: 5.0
+  min_delta: 10.0
   log_path: null
 
 td3:
-  total_steps: 20000
+  total_steps: 30000
   batch_size: 64
   policy_delay: 2
   learning_rate: 0.001
@@ -82,8 +82,8 @@ td3:
   eval_interval: 2000
   eval_episodes: 10
   max_steps: 200
-  target_return: -50
+  target_return: -200
   target_patience: 3
   plateau_patience: 10
-  min_delta: 5.0
+  min_delta: 10.0
   log_path: null

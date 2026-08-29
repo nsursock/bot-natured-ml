@@ -61,7 +61,7 @@ class PPOConfig:
     target_return: Optional[float] = None  # None = plateau only
     target_patience: int = 3      # consecutive evals meeting target
     plateau_patience: int = 10    # consecutive evals without improvement
-    min_delta: float = 1.0        # min improvement to reset plateau counter
+    min_delta: float = 5.0        # min improvement to reset plateau (CartPole scale)
 
     # Logging
     log_path: Optional[str] = None  # JSONL metrics log path
@@ -105,7 +105,7 @@ class SACConfig:
     target_return: Optional[float] = None
     target_patience: int = 3
     plateau_patience: int = 10
-    min_delta: float = 1.0
+    min_delta: float = 10.0       # min improvement (Pendulum scale: -1500 to 0)
 
     # Logging
     log_path: Optional[str] = None
@@ -147,7 +147,7 @@ class TD3Config:
     target_return: Optional[float] = None
     target_patience: int = 3
     plateau_patience: int = 10
-    min_delta: float = 1.0
+    min_delta: float = 10.0       # min improvement (Pendulum scale: -1500 to 0)
 
     # Logging
     log_path: Optional[str] = None

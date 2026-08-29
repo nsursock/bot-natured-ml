@@ -36,7 +36,7 @@ ppo:
   target_return: null
   target_patience: 3         # consecutive evals meeting target
   plateau_patience: 10       # consecutive evals without improvement
-  min_delta: 1.0             # min improvement to reset plateau counter
+  min_delta: 5.0             # min improvement to reset plateau (CartPole scale)
 
   # Logging
   log_path: null             # JSONL metrics log path
@@ -76,7 +76,7 @@ sac:
   target_return: null
   target_patience: 3
   plateau_patience: 10
-  min_delta: 1.0
+  min_delta: 10.0
 
   # Logging
   log_path: null
@@ -114,7 +114,7 @@ td3:
   target_return: null
   target_patience: 3
   plateau_patience: 10
-  min_delta: 1.0
+  min_delta: 10.0
 
   # Logging
   log_path: null
