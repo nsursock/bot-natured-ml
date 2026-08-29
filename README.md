@@ -21,6 +21,7 @@ Reinforcement learning algorithms implemented from scratch in [Apple MLX](https:
 - **Rich metrics** — 12+ diagnostic metrics per algorithm (policy loss, value loss, entropy, KL, clip fraction, explained variance, grad norms, SPS, Q-losses, alpha, twin-Q diff, etc.) logged to JSONL.
 - **Early stopping** — target-based (env solved) and plateau-based early stopping, configurable per algorithm.
 - **Multi-seed benchmarking** — `--seeds` CLI option runs all algorithms across multiple seeds with aggregate statistics.
+- **Solve sweep** — `benches/solve.py` sweeps `n_envs` and reports steps-to-solve (sample efficiency) and time-to-solve (wall clock) at each scale, answering "does it still learn as I scale parallelism, and does it get faster or slower?"
 - **PPO stability** — orthogonal weight initialization, minibatching, value loss clipping, and per-minibatch advantage normalization, matching CleanRL/PureJaxRL reference implementations.
 
 ## Installation
@@ -38,18 +39,22 @@ Dependencies: `mlx>=0.32`, `pyyaml>=6.0`
 
 ```bash
 # Solve benchmark — verifies PPO/SAC/TD3 solve their canonical envs
-python -m benches.solve -c configs/rl_solve.yaml
+python -m benches.solve -c configs/rl_solve.yaml -n 64
 
-# Multi-seed run with aggregate statistics
-python -m benches.solve -c configs/rl_solve.yaml -s 42 123 7
+# Sweep n_envs — does it still solve as parallelism scales?
+# Reports steps-to-solve (sample efficiency) and time-to-solve (wall clock).
+python -m benches.solve -c configs/rl_solve.yaml -n 1 8 64 256 1024
 
-# Override n_envs and compile for all algorithms
-python -m benches.solve -c configs/rl_solve.yaml -n 64 --compile
+# Doubling sweep with multi-seed for statistical reliability
+python -m benches.solve -c configs/rl_solve.yaml --min-envs 1 --max-envs 1024 -s 42 123 7
+
+# Sweep with gradient_steps=1 and compiled updates (SAC/TD3)
+python -m benches.solve -c configs/rl_solve.yaml -n 64 256 --gradient-steps 1 --compile
 
 # Smoke run — tiny budgets for fast CI (no target stopping)
 python -m benches.solve --smoke
 
-# Logs auto-written to logs/run_<timestamp>/
+# Logs auto-written to logs/solve_<timestamp>/
 ```
 
 ### Run the scale benchmark
