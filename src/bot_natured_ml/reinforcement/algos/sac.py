@@ -190,10 +190,14 @@ def train_sac(config: SACConfig | None = None, **overrides) -> tuple:
 
     fps = FPSTracker()
     logger = MetricsLogger(config.log_path)
-    stopper = EarlyStopper(config.target_return, config.patience, config.min_delta)
+    stopper = EarlyStopper(
+        config.target_return, config.target_patience, config.plateau_patience, config.min_delta
+    )
 
     obs, state = env.reset()
     ep_reward = 0.0
+    last_c_grad_norm = 0.0
+    last_a_grad_norm = 0.0
 
     for step in range(1, config.total_steps + 1):
         # --- Rollout ---
@@ -205,6 +209,12 @@ def train_sac(config: SACConfig | None = None, **overrides) -> tuple:
             action = action[0]
 
         next_obs, next_state, reward, terminated, truncated = env.step(state, action)
+        # Force env-step compute to prevent MLX lazy-graph buildup across the
+        # entire training run (env outputs use mx.sin/mx.cos/mx.stack/mx.clip).
+        # Without this, the replay buffer accumulates un-evaluated arrays whose
+        # graph depth grows with total step count, and sps_rollout only measures
+        # sub-millisecond graph construction rather than real env compute.
+        mx.eval(next_obs, next_state)
         # Store terminated (not truncated) for correct bootstrapping.
         # Reset env on either, but keep last obs/state for buffer if truncated.
         buffer.add(obs, action, reward, next_obs, terminated)
@@ -213,7 +223,7 @@ def train_sac(config: SACConfig | None = None, **overrides) -> tuple:
         else:
             obs, state = next_obs, next_state
         ep_reward += reward
-        fps.end("rollout", 1)
+        fps.end("rollout", 1, next_obs, next_state)
 
         # --- Update ---
         if buffer.size >= config.batch_size:
@@ -226,12 +236,14 @@ def train_sac(config: SACConfig | None = None, **overrides) -> tuple:
             c_loss, c_grads = c_grad_fn(
                 critic, target_critic, actor, o, a, r, no, d, current_alpha, config.gamma
             )
-            c_grads, _ = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+            c_grads, c_pre_clip_norm = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+            last_c_grad_norm = float(c_pre_clip_norm.item())
             critic_opt.update(critic, c_grads)
 
             # Actor update
             a_loss, a_grads = a_grad_fn(actor, critic, o, current_alpha)
-            a_grads, _ = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+            a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+            last_a_grad_norm = float(a_pre_clip_norm.item())
             actor_opt.update(actor, a_grads)
 
             # Alpha update (manual SGD on log_alpha)
@@ -257,13 +269,10 @@ def train_sac(config: SACConfig | None = None, **overrides) -> tuple:
                 metrics.update(cm)
                 metrics.update(am)
 
-                # Grad norms (recompute raw grads)
-                _, raw_c_grads = c_grad_fn(
-                    critic, target_critic, actor, o, a, r, no, d, current_alpha, config.gamma
-                )
-                _, raw_a_grads = a_grad_fn(actor, critic, o, current_alpha)
-                metrics["critic_grad_norm"] = float(grad_norm(raw_c_grads).item())
-                metrics["actor_grad_norm"] = float(grad_norm(raw_a_grads).item())
+                # Grad norms captured inline during the update (pre-clip,
+                # on the pre-update weights — the actual gradient applied).
+                metrics["critic_grad_norm"] = last_c_grad_norm
+                metrics["actor_grad_norm"] = last_a_grad_norm
 
             # Alpha metrics
             alpha_val = float(mx.exp(log_alpha).item()) if config.learnable_alpha else config.alpha

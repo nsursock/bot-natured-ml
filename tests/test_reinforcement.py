@@ -8,6 +8,7 @@ return signature and key metric fields).
 """
 
 import json
+import math
 from pathlib import Path
 
 import mlx.core as mx
@@ -351,7 +352,7 @@ class TestMetricsLogger:
 
 class TestEarlyStopper:
     def test_target_reached(self):
-        stopper = EarlyStopper(target_return=100.0, patience=2, min_delta=1.0)
+        stopper = EarlyStopper(target_return=100.0, target_patience=2, min_delta=1.0)
         assert stopper.update(50.0) is False   # below target
         assert stopper.update(100.0) is False   # 1st hit
         assert stopper.update(105.0) is True    # 2nd consecutive hit -> stop
@@ -359,7 +360,7 @@ class TestEarlyStopper:
         assert stopper.stop_reason == "target"
 
     def test_target_reset_on_miss(self):
-        stopper = EarlyStopper(target_return=100.0, patience=3, min_delta=1.0)
+        stopper = EarlyStopper(target_return=100.0, target_patience=3, min_delta=1.0)
         stopper.update(100.0)  # hit 1
         stopper.update(99.0)   # miss -> reset
         stopper.update(100.0)  # hit 1 again
@@ -367,7 +368,7 @@ class TestEarlyStopper:
         assert stopper.update(101.0) is True   # hit 3 -> stop
 
     def test_plateau_detected(self):
-        stopper = EarlyStopper(target_return=None, patience=3, min_delta=5.0)
+        stopper = EarlyStopper(target_return=None, plateau_patience=3, min_delta=5.0)
         stopper.update(100.0)  # new best, plateau=0
         stopper.update(102.0)  # improvement < 5, plateau=1
         stopper.update(103.0)  # plateau=2
@@ -375,7 +376,7 @@ class TestEarlyStopper:
         assert stopper.stop_reason == "plateau"
 
     def test_plateau_reset_on_improvement(self):
-        stopper = EarlyStopper(target_return=None, patience=3, min_delta=5.0)
+        stopper = EarlyStopper(target_return=None, plateau_patience=3, min_delta=5.0)
         stopper.update(100.0)  # best=100, plateau=0
         stopper.update(101.0)  # plateau=1
         stopper.update(110.0)  # improvement > 5, best=110, plateau=0
@@ -384,15 +385,29 @@ class TestEarlyStopper:
         assert stopper.update(113.0) is True   # plateau=3 -> stop
 
     def test_no_stop_with_disabled_target_and_fresh_improvements(self):
-        stopper = EarlyStopper(target_return=None, patience=3, min_delta=1.0)
+        stopper = EarlyStopper(target_return=None, plateau_patience=3, min_delta=1.0)
         for v in [10, 20, 30, 40, 50]:
             assert stopper.update(float(v)) is False
         assert stopper.stopped_early is False
 
     def test_never_called(self):
-        stopper = EarlyStopper(target_return=100.0, patience=1)
+        stopper = EarlyStopper(target_return=100.0, target_patience=1)
         assert stopper.stopped_early is False
         assert stopper.stop_reason is None
+
+    def test_target_works_with_high_plateau_patience(self):
+        """Regression for P0 #2: disabling plateau must not disable target.
+
+        Previously a single ``patience`` field was used for both target and
+        plateau counting, so setting it to 1M to disable plateau also made
+        target stopping require 1M consecutive hits.
+        """
+        stopper = EarlyStopper(
+            target_return=100.0, target_patience=2, plateau_patience=1_000_000,
+        )
+        assert stopper.update(100.0) is False  # hit 1
+        assert stopper.update(105.0) is True   # hit 2 -> stop (target)
+        assert stopper.stop_reason == "target"
 
 
 # ------------------------------------------------------------------------------
@@ -618,7 +633,7 @@ class TestEarlyStoppingInTraining:
         """PPO should stop early when a very low target is set."""
         model, metrics = train_ppo(
             epochs=1000, steps_per_epoch=32, eval_interval=1, eval_episodes=1,
-            target_return=-1000.0, patience=1, min_delta=0.1, seed=0,
+            target_return=-1000.0, target_patience=1, min_delta=0.1, seed=0,
         )
         # Should have stopped well before 1000 epochs
         assert len(metrics) < 100
@@ -630,7 +645,7 @@ class TestEarlyStoppingInTraining:
         """PPO should stop on plateau even without a target."""
         model, metrics = train_ppo(
             epochs=1000, steps_per_epoch=16, eval_interval=1, eval_episodes=1,
-            target_return=None, patience=3, min_delta=100.0, seed=0,
+            target_return=None, plateau_patience=3, min_delta=100.0, seed=0,
         )
         # With min_delta=100, eval returns won't improve enough -> plateau
         assert len(metrics) < 100
@@ -642,7 +657,7 @@ class TestEarlyStoppingInTraining:
         """With target_return=None and high patience, should run all epochs."""
         model, metrics = train_ppo(
             epochs=3, steps_per_epoch=16, eval_interval=1, eval_episodes=1,
-            target_return=None, patience=100, min_delta=0.0, seed=0,
+            target_return=None, plateau_patience=100, min_delta=0.0, seed=0,
         )
         assert len(metrics) == 3
         assert metrics[-1].get("stopped_early") is None
@@ -651,7 +666,7 @@ class TestEarlyStoppingInTraining:
         actor, metrics = train_sac(
             total_steps=10000, batch_size=16, warmup_steps=10, log_interval=32,
             eval_interval=32, eval_episodes=1,
-            target_return=-10000.0, patience=1, min_delta=0.1, seed=0,
+            target_return=-10000.0, target_patience=1, min_delta=0.1, seed=0,
         )
         assert len(metrics) < 100
         last = metrics[-1]
@@ -662,9 +677,127 @@ class TestEarlyStoppingInTraining:
         actor, metrics = train_td3(
             total_steps=10000, batch_size=16, warmup_steps=10, log_interval=32,
             eval_interval=32, eval_episodes=1,
-            target_return=-10000.0, patience=1, min_delta=0.1, seed=0,
+            target_return=-10000.0, target_patience=1, min_delta=0.1, seed=0,
         )
         assert len(metrics) < 100
         last = metrics[-1]
         assert last.get("stopped_early") is True
         assert last.get("stop_reason") == "target"
+
+
+# ------------------------------------------------------------------------------
+# P0 #1 regression: grad norms must be pre-clip, not post-update recompute
+# ------------------------------------------------------------------------------
+
+class TestGradNormLogging:
+    def test_ppo_grad_norm_independent_of_sgd_epochs(self):
+        """Regression for P0 #1: grad norms are pre-clip from the first SGD pass.
+
+        The old code recomputed grads AFTER the optimizer step on updated
+        weights, so the logged norm changed with ``sgd_epochs``. The fix
+        captures the pre-clip norm from the first SGD epoch (the gradient
+        w.r.t. the model that generated the rollout), making it independent
+        of how many SGD sub-epochs follow.
+        """
+        _, m1 = train_ppo(
+            epochs=1, steps_per_epoch=64, sgd_epochs=1, eval_interval=10, seed=0,
+        )
+        _, m2 = train_ppo(
+            epochs=1, steps_per_epoch=64, sgd_epochs=4, eval_interval=10, seed=0,
+        )
+        # First SGD epoch is identical (same seed, same model, same rollout),
+        # so the pre-clip grad norm must match.
+        assert abs(m1[0]["actor_grad_norm"] - m2[0]["actor_grad_norm"]) < 1e-4
+        assert abs(m1[0]["critic_grad_norm"] - m2[0]["critic_grad_norm"]) < 1e-4
+
+    def test_ppo_grad_norms_finite_and_positive(self):
+        """Logged grad norms must be finite and non-negative (not NaN/Inf)."""
+        _, metrics = train_ppo(
+            epochs=1, steps_per_epoch=32, sgd_epochs=2, eval_interval=10, seed=0,
+        )
+        m = metrics[0]
+        assert m["actor_grad_norm"] > 0
+        assert m["critic_grad_norm"] > 0
+        assert math.isfinite(m["actor_grad_norm"])
+        assert math.isfinite(m["critic_grad_norm"])
+
+
+# ------------------------------------------------------------------------------
+# P0 #3 regression: GAE bootstraps truncated steps with V(s_truncated)
+# ------------------------------------------------------------------------------
+
+class TestGaeTruncation:
+    def test_truncated_step_uses_trunc_value(self):
+        """A truncated step bootstraps with V(s_truncated), not V(s_{t+1})."""
+        from bot_natured_ml.reinforcement.algos.ppo import compute_gae
+
+        # Single step that truncates (terminated=False).
+        # val_buf[1] = 99.0 simulates V(s_0 of next episode) — the wrong
+        # bootstrap the old code used. trunc_values[0] = 10.0 is V(s_truncated).
+        rewards = [1.0]
+        values = [0.0, 99.0]
+        dones = [False]
+        trunc_values = [10.0]
+
+        returns, _, _, _ = compute_gae(
+            rewards, values, dones, trunc_values, gamma=0.99, gae_lambda=0.95,
+        )
+        # returns[0] = raw_gae[0] + values[0] = 10.9 + 0.0 = 10.9
+        # (advantages are normalized internally; returns preserve the raw GAE)
+        assert abs(float(returns[0].item()) - 10.9) < 1e-4
+
+    def test_non_truncated_step_uses_next_value(self):
+        """A non-truncated, non-terminated step bootstraps with val_buf[t+1]."""
+        from bot_natured_ml.reinforcement.algos.ppo import compute_gae
+
+        rewards = [1.0]
+        values = [0.0, 5.0]
+        dones = [False]
+        trunc_values = [None]
+
+        returns, _, _, _ = compute_gae(
+            rewards, values, dones, trunc_values, gamma=0.99, gae_lambda=0.95,
+        )
+        # delta = 1.0 + 0.99 * 5.0 - 0.0 = 5.95; returns[0] = 5.95 + 0.0
+        assert abs(float(returns[0].item()) - 5.95) < 1e-4
+
+    def test_terminated_step_zeros_bootstrap(self):
+        """A terminated step zeros the bootstrap regardless of next value."""
+        from bot_natured_ml.reinforcement.algos.ppo import compute_gae
+
+        rewards = [1.0]
+        values = [0.0, 5.0]
+        dones = [True]
+        trunc_values = [None]
+
+        returns, _, _, _ = compute_gae(
+            rewards, values, dones, trunc_values, gamma=0.99, gae_lambda=0.95,
+        )
+        # delta = 1.0 + 0.99 * 5.0 * 0 - 0.0 = 1.0; returns[0] = 1.0 + 0.0
+        assert abs(float(returns[0].item()) - 1.0) < 1e-4
+
+    def test_truncation_does_not_corrupt_adjacent_step(self):
+        """A truncated step's bootstrap must not leak into the next episode."""
+        from bot_natured_ml.reinforcement.algos.ppo import compute_gae
+
+        # Step 0 truncates (trunc_values[0] = 10.0). Step 1 is the first step
+        # of a new episode — its bootstrap should use val_buf[2], not the
+        # truncation value from step 0.
+        rewards = [1.0, 1.0]
+        values = [0.0, 0.0, 7.0]  # val_buf[2] = V(s of new episode step 1)
+        dones = [False, False]
+        trunc_values = [10.0, None]  # step 0 truncated, step 1 not
+
+        returns, _, _, _ = compute_gae(
+            rewards, values, dones, trunc_values, gamma=0.99, gae_lambda=0.95,
+        )
+        # Step 1 (t=1): next_value = val_buf[2] = 7.0 (not truncated)
+        #   delta_1 = 1.0 + 0.99 * 7.0 - 0.0 = 7.93
+        #   gae_1 = 7.93; returns[1] = 7.93 + 0.0
+        # Step 0 (t=0): truncated -> next_value = trunc_values[0] = 10.0
+        #   delta_0 = 1.0 + 0.99 * 10.0 - 0.0 = 10.9
+        #   gae_0 = 10.9 + 0.99 * 0.95 * 7.93; returns[0] = gae_0 + 0.0
+        expected_gae_1 = 7.93
+        expected_gae_0 = 10.9 + 0.99 * 0.95 * expected_gae_1
+        assert abs(float(returns[1].item()) - expected_gae_1) < 1e-4
+        assert abs(float(returns[0].item()) - expected_gae_0) < 1e-4

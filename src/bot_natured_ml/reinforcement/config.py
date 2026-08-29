@@ -56,7 +56,8 @@ class PPOConfig:
 
     # Early stopping (target OR plateau)
     target_return: Optional[float] = None  # None = plateau only
-    patience: int = 3             # consecutive evals meeting condition
+    target_patience: int = 3      # consecutive evals meeting target
+    plateau_patience: int = 10    # consecutive evals without improvement
     min_delta: float = 1.0        # min improvement to reset plateau counter
 
     # Logging
@@ -99,7 +100,8 @@ class SACConfig:
 
     # Early stopping (target OR plateau)
     target_return: Optional[float] = None
-    patience: int = 3
+    target_patience: int = 3
+    plateau_patience: int = 10
     min_delta: float = 1.0
 
     # Logging
@@ -140,7 +142,8 @@ class TD3Config:
 
     # Early stopping (target OR plateau)
     target_return: Optional[float] = None
-    patience: int = 3
+    target_patience: int = 3
+    plateau_patience: int = 10
     min_delta: float = 1.0
 
     # Logging

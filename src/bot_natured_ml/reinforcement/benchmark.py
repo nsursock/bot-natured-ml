@@ -74,9 +74,11 @@ def run_benchmarks(
     # For benchmarks: disable plateau-based early stopping unconditionally.
     # We only want to stop early when the env is actually solved (target
     # reached), not when learning plateaus — a plateau might just be a
-    # temporary stall. Setting patience very high makes plateau unreachable.
+    # temporary stall. Setting plateau_patience very high makes plateau
+    # unreachable while leaving target_patience at its configured value so
+    # the benchmark can still stop early when the env is solved.
     for algo_cfg in (config.ppo, config.sac, config.td3):
-        algo_cfg.patience = 1_000_000
+        algo_cfg.plateau_patience = 1_000_000
 
     print("=" * 60)
     print("  Apple MLX Reinforcement Learning Suite (macOS Optimized)")

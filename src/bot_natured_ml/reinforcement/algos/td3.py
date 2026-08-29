@@ -180,10 +180,14 @@ def train_td3(config: TD3Config | None = None, **overrides) -> tuple:
 
     fps = FPSTracker()
     logger = MetricsLogger(config.log_path)
-    stopper = EarlyStopper(config.target_return, config.patience, config.min_delta)
+    stopper = EarlyStopper(
+        config.target_return, config.target_patience, config.plateau_patience, config.min_delta
+    )
 
     obs, state = env.reset()
     ep_reward = 0.0
+    last_c_grad_norm = 0.0
+    last_a_grad_norm = 0.0
 
     for step in range(1, config.total_steps + 1):
         # --- Rollout ---
@@ -197,6 +201,12 @@ def train_td3(config: TD3Config | None = None, **overrides) -> tuple:
             )
 
         next_obs, next_state, reward, terminated, truncated = env.step(state, action)
+        # Force env-step compute to prevent MLX lazy-graph buildup across the
+        # entire training run (env outputs use mx.sin/mx.cos/mx.stack/mx.clip).
+        # Without this, the replay buffer accumulates un-evaluated arrays whose
+        # graph depth grows with total step count, and sps_rollout only measures
+        # sub-millisecond graph construction rather than real env compute.
+        mx.eval(next_obs, next_state)
         # Store terminated (not truncated) for correct bootstrapping.
         buffer.add(obs, action, reward, next_obs, terminated)
         if terminated or truncated:
@@ -204,7 +214,7 @@ def train_td3(config: TD3Config | None = None, **overrides) -> tuple:
         else:
             obs, state = next_obs, next_state
         ep_reward += reward
-        fps.end("rollout", 1)
+        fps.end("rollout", 1, next_obs, next_state)
 
         # --- Update ---
         if buffer.size >= config.batch_size:
@@ -216,13 +226,15 @@ def train_td3(config: TD3Config | None = None, **overrides) -> tuple:
                 critic, target_critic, target_actor, o, a, r, no, d,
                 config.gamma, config.policy_noise, config.noise_clip, config.max_action,
             )
-            c_grads, _ = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+            c_grads, c_pre_clip_norm = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+            last_c_grad_norm = float(c_pre_clip_norm.item())
             critic_opt.update(critic, c_grads)
 
             # 2. Delayed actor + target update
             if step % config.policy_delay == 0:
                 a_loss, a_grads = a_grad_fn(actor, critic, o)
-                a_grads, _ = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+                a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+                last_a_grad_norm = float(a_pre_clip_norm.item())
                 actor_opt.update(actor, a_grads)
 
                 soft_update(target_critic, critic, tau=config.tau)
@@ -244,16 +256,12 @@ def train_td3(config: TD3Config | None = None, **overrides) -> tuple:
                 metrics.update(cm)
                 metrics.update(am)
 
-                # Grad norms
-                _, raw_c_grads = c_grad_fn(
-                    critic, target_critic, target_actor, o, a, r, no, d,
-                    config.gamma, config.policy_noise, config.noise_clip, config.max_action,
-                )
-                metrics["critic_grad_norm"] = float(grad_norm(raw_c_grads).item())
+                # Grad norms captured inline during the update (pre-clip,
+                # on the pre-update weights — the actual gradient applied).
+                metrics["critic_grad_norm"] = last_c_grad_norm
 
                 if step % config.policy_delay == 0:
-                    _, raw_a_grads = a_grad_fn(actor, critic, o)
-                    metrics["actor_grad_norm"] = float(grad_norm(raw_a_grads).item())
+                    metrics["actor_grad_norm"] = last_a_grad_norm
 
             metrics["exploration_noise_std"] = config.exploration_noise
 

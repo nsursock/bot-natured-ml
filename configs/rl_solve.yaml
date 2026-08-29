@@ -24,7 +24,8 @@ ppo:
   eval_episodes: 10
   max_steps: 500
   target_return: 475
-  patience: 3
+  target_patience: 3
+  plateau_patience: 10
   min_delta: 5.0
   log_path: null
 
@@ -52,7 +53,8 @@ sac:
   eval_episodes: 10
   max_steps: 200
   target_return: -50
-  patience: 3
+  target_patience: 3
+  plateau_patience: 10
   min_delta: 5.0
   log_path: null
 
@@ -80,6 +82,7 @@ td3:
   eval_episodes: 10
   max_steps: 200
   target_return: -50
-  patience: 3
+  target_patience: 3
+  plateau_patience: 10
   min_delta: 5.0
   log_path: null

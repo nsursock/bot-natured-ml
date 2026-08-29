@@ -41,11 +41,17 @@ class ActorCritic(nn.Module):
         return logits, value.squeeze(-1)
 
 
-def compute_gae(rewards, values, dones, gamma=0.99, gae_lambda=0.95):
+def compute_gae(rewards, values, dones, trunc_values, gamma=0.99, gae_lambda=0.95):
     advantages = []
     gae = 0.0
     for t in reversed(range(len(rewards))):
-        next_value = values[t + 1] if t + 1 < len(values) else 0.0
+        if not dones[t] and trunc_values[t] is not None:
+            # Truncated (not terminated): bootstrap with V(s_truncated),
+            # not V(s_{t+1}) which may be V(s_0 of the next episode) after
+            # the env resets on truncation.
+            next_value = trunc_values[t]
+        else:
+            next_value = values[t + 1] if t + 1 < len(values) else 0.0
         delta = rewards[t] + gamma * next_value * (1.0 - float(dones[t])) - values[t]
         gae = delta + gamma * gae_lambda * (1.0 - float(dones[t])) * gae
         advantages.insert(0, gae)
@@ -166,7 +172,9 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
     loss_and_grad_fn = nn.value_and_grad(model, ppo_loss)
     fps = FPSTracker()
     logger = MetricsLogger(config.log_path)
-    stopper = EarlyStopper(config.target_return, config.patience, config.min_delta)
+    stopper = EarlyStopper(
+        config.target_return, config.target_patience, config.plateau_patience, config.min_delta
+    )
 
     for epoch in range(config.epochs):
         # --- LR schedule ---
@@ -176,7 +184,9 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
         optimizer.learning_rate = current_lr
 
         # --- Rollout ---
-        obs_buf, act_buf, rew_buf, val_buf, done_buf, logp_buf = [], [], [], [], [], []
+        obs_buf, act_buf, rew_buf, val_buf, done_buf, logp_buf, trunc_val_buf = (
+            [], [], [], [], [], [], []
+        )
         obs = env.reset()
         ep_returns, current_ep_return = [], 0.0
 
@@ -189,6 +199,9 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
             log_prob = (logits - mx.logsumexp(logits))[action]
 
             next_obs, reward, terminated, truncated = env.step(obs, action)
+            # Force env-step compute to prevent MLX lazy-graph buildup across
+            # the rollout (env outputs use mx.sin/mx.cos/mx.stack/mx.clip).
+            mx.eval(next_obs)
             # Reset on either termination or truncation, but only terminated
             # should zero the GAE bootstrap (truncation is artificial).
             done = terminated or truncated
@@ -199,6 +212,15 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
             val_buf.append(float(value.item()))
             done_buf.append(terminated)  # bootstrap zeroing: terminated only
             logp_buf.append(log_prob)
+
+            # When truncated (not terminated), bootstrap GAE with V(s_truncated)
+            # — the state the episode was actually in when cut off — not
+            # V(s_0 of the next episode) which would land in val_buf[t+1].
+            if truncated and not terminated:
+                _, trunc_val = model(next_obs[None, :])
+                trunc_val_buf.append(float(trunc_val[0].item()))
+            else:
+                trunc_val_buf.append(None)
 
             current_ep_return += reward
             obs = env.reset() if done else next_obs
@@ -213,7 +235,7 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
         val_buf.append(float(last_val[0].item()))
 
         returns, advantages, adv_mean, adv_std = compute_gae(
-            rew_buf, val_buf, done_buf, config.gamma, config.gae_lambda
+            rew_buf, val_buf, done_buf, trunc_val_buf, config.gamma, config.gae_lambda
         )
 
         obs_tensor = mx.stack(obs_buf)
@@ -222,10 +244,19 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
 
         # --- SGD updates ---
         fps.begin("update")
-        for _ in range(config.sgd_epochs):
+        actor_grad_norm = 0.0
+        critic_grad_norm = 0.0
+        for sgd_epoch in range(config.sgd_epochs):
             loss, grads = loss_and_grad_fn(
                 model, obs_tensor, act_tensor, logp_tensor, returns, advantages, config.clip_eps
             )
+            # Capture pre-clip grad norms from the first SGD pass — these are
+            # the gradients w.r.t. the model that generated the rollout, before
+            # any in-epoch update. Recomputing after the update (as before)
+            # measured a different loss surface on updated weights.
+            if sgd_epoch == 0:
+                actor_grad_norm = float(sub_grad_norm(grads, "actor").item())
+                critic_grad_norm = float(sub_grad_norm(grads, "critic").item())
             grads, _ = clip_grad_norm(grads, config.max_grad_norm)
             optimizer.update(model, grads)
             mx.eval(model.parameters(), optimizer.state)
@@ -236,13 +267,8 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
             model, obs_tensor, act_tensor, logp_tensor, returns, advantages, config.clip_eps
         )
 
-        # Grad norms (compute before clipping was applied — recompute raw grads)
-        _, raw_grads = loss_and_grad_fn(
-            model, obs_tensor, act_tensor, logp_tensor, returns, advantages, config.clip_eps
-        )
-        metrics["actor_grad_norm"] = float(sub_grad_norm(raw_grads, "actor").item())
-        metrics["critic_grad_norm"] = float(sub_grad_norm(raw_grads, "critic").item())
-
+        metrics["actor_grad_norm"] = actor_grad_norm
+        metrics["critic_grad_norm"] = critic_grad_norm
         metrics["advantage_mean"] = adv_mean
         metrics["advantage_std"] = adv_std
         metrics["learning_rate"] = current_lr

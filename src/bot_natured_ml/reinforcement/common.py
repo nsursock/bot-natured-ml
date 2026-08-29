@@ -252,17 +252,25 @@ class EarlyStopper:
     """Target-or-plateau early stopping for RL training.
 
     Stops training if either:
-    - ``eval_return >= target_return`` for ``patience`` consecutive evals, OR
+    - ``eval_return >= target_return`` for ``target_patience`` consecutive
+      evals, OR
     - ``eval_return`` hasn't improved by at least ``min_delta`` over the best
-      seen value for ``patience`` consecutive evals (plateau).
+      seen value for ``plateau_patience`` consecutive evals (plateau).
+
+    The two patience counters are independent so that disabling plateau
+    detection (setting ``plateau_patience`` very high) does not also disable
+    target-based stopping.
 
     Parameters
     ----------
     target_return : float | None
         Eval return threshold that indicates "solved". ``None`` disables
         target-based stopping (plateau only).
-    patience : int
-        Number of consecutive evals meeting the stop condition before stopping.
+    target_patience : int
+        Number of consecutive evals meeting the target before stopping.
+    plateau_patience : int
+        Number of consecutive evals without sufficient improvement before
+        stopping (plateau).
     min_delta : float
         Minimum improvement in eval return to reset the plateau counter.
     """
@@ -270,11 +278,13 @@ class EarlyStopper:
     def __init__(
         self,
         target_return: Optional[float] = None,
-        patience: int = 3,
+        target_patience: int = 3,
+        plateau_patience: int = 10,
         min_delta: float = 1.0,
     ):
         self.target_return = target_return
-        self.patience = patience
+        self.target_patience = target_patience
+        self.plateau_patience = plateau_patience
         self.min_delta = min_delta
         self._best_return: float = -float("inf")
         self._target_hits: int = 0
@@ -291,7 +301,7 @@ class EarlyStopper:
             if eval_return > self._best_return + self.min_delta:
                 self._best_return = eval_return
             self._plateau_count = 0
-            if self._target_hits >= self.patience:
+            if self._target_hits >= self.target_patience:
                 self.stopped_early = True
                 self.stop_reason = "target"
                 return True
@@ -304,7 +314,7 @@ class EarlyStopper:
                 self._plateau_count = 0
             else:
                 self._plateau_count += 1
-                if self._plateau_count >= self.patience:
+                if self._plateau_count >= self.plateau_patience:
                     self.stopped_early = True
                     self.stop_reason = "plateau"
                     return True

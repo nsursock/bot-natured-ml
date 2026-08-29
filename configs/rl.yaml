@@ -31,7 +31,8 @@ ppo:
 
   # Early stopping (target OR plateau; null = disabled)
   target_return: null
-  patience: 3                # consecutive evals meeting condition
+  target_patience: 3         # consecutive evals meeting target
+  plateau_patience: 10       # consecutive evals without improvement
   min_delta: 1.0             # min improvement to reset plateau counter
 
   # Logging
@@ -70,7 +71,8 @@ sac:
 
   # Early stopping (target OR plateau; null = disabled)
   target_return: null
-  patience: 3
+  target_patience: 3
+  plateau_patience: 10
   min_delta: 1.0
 
   # Logging
@@ -107,7 +109,8 @@ td3:
 
   # Early stopping (target OR plateau; null = disabled)
   target_return: null
-  patience: 3
+  target_patience: 3
+  plateau_patience: 10
   min_delta: 1.0
 
   # Logging
