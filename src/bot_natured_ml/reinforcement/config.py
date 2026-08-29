@@ -87,6 +87,7 @@ class SACConfig:
     warmup_steps: int = 1000
     log_interval: int = 2000
     seed: Optional[int] = None
+    n_envs: int = 1  # 1 = scalar env (backward compat); >1 = vectorized
 
     # Learnable entropy temperature
     learnable_alpha: bool = True
@@ -134,6 +135,7 @@ class TD3Config:
     exploration_noise: float = 0.1
     log_interval: int = 2000
     seed: Optional[int] = None
+    n_envs: int = 1  # 1 = scalar env (backward compat); >1 = vectorized
 
     # Gradient clipping (0 = no clipping)
     max_grad_norm_actor: float = 1.0

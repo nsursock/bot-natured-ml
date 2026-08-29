@@ -32,7 +32,9 @@ from .algos import (
     train_ppo,
     train_ppo_vectorized,
     train_sac,
+    train_sac_vectorized,
     train_td3,
+    train_td3_vectorized,
 )
 from .benchmark import run_benchmarks
 
@@ -67,6 +69,8 @@ __all__ = [
     "train_ppo",
     "train_ppo_vectorized",
     "train_sac",
+    "train_sac_vectorized",
     "train_td3",
+    "train_td3_vectorized",
     "run_benchmarks",
 ]

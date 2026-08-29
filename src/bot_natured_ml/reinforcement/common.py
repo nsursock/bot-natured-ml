@@ -47,6 +47,42 @@ class ReplayBuffer:
         self.ptr = (self.ptr + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
 
+    def add_batch(
+        self,
+        obs: mx.array,
+        action: mx.array,
+        reward: mx.array,
+        next_obs: mx.array,
+        done: mx.array,
+    ):
+        """Insert N transitions in a single batched write.
+
+        Parameters
+        ----------
+        obs : ``(N, obs_dim)``
+        action : ``(N, act_dim)``
+        reward : ``(N,)`` float
+        next_obs : ``(N, obs_dim)`` — pre-reset state for truncated envs
+        done : ``(N,)`` bool/float — terminated only (not truncated)
+
+        Handles ring-buffer wraparound: if ``ptr + N > capacity``, the write
+        splits across the end and beginning of the buffer.
+        """
+        n = obs.shape[0]
+        reward_list = reward.tolist() if isinstance(reward, mx.array) else list(reward)
+        done_list = done.tolist() if isinstance(done, mx.array) else list(done)
+
+        for i in range(n):
+            idx = (self.ptr + i) % self.capacity
+            self.obs[idx] = obs[i]
+            self.actions[idx] = action[i]
+            self.rewards[idx] = float(reward_list[i])
+            self.next_obs[idx] = next_obs[i]
+            self.dones[idx] = float(done_list[i])
+
+        self.ptr = (self.ptr + n) % self.capacity
+        self.size = min(self.size + n, self.capacity)
+
     def sample(self, batch_size: int) -> Tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
         indices = mx.random.randint(0, self.size, shape=(batch_size,))
         idx_list = indices.tolist()

@@ -24,7 +24,7 @@ from ..common import (
     soft_update,
 )
 from ..config import TD3Config
-from ..envs import PendulumEnv
+from ..envs import PendulumEnv, PendulumVectorEnv
 
 
 class TD3Actor(nn.Module):
@@ -293,6 +293,180 @@ def train_td3(config: TD3Config | None = None, **overrides) -> tuple:
     else:
         # Loop completed without early stop
         pass
+
+    logger.close()
+    return actor, logger.history
+
+
+def train_td3_vectorized(config: TD3Config | None = None, **overrides) -> tuple:
+    """Train TD3 with vectorized environments.
+
+    Uses :class:`PendulumVectorEnv` with ``config.n_envs`` parallel envs.
+    Each iteration steps all N envs and inserts N transitions via
+    ``add_batch()``. Gradient updates maintain the same 1:1 update-to-step
+    ratio as scalar (N updates per iteration). Delayed actor updates and
+    target network soft updates follow the same ``policy_delay`` schedule.
+
+    Preserves all TD3 correctness behavior:
+    - terminated-only done flag for Q-target bootstrapping
+    - pre-reset next_obs for truncated envs
+    - clipped target policy noise
+    - delayed actor + target updates
+    - mx.eval at rollout boundary (P0 #4)
+    - pre-clip grad norms
+
+    Returns
+    -------
+    (actor, metrics_history)
+    """
+    if config is None:
+        config = TD3Config()
+    if overrides:
+        config = replace(config, **overrides)
+
+    assert config.n_envs > 0, "n_envs must be > 0"
+    n_envs = config.n_envs
+
+    if config.seed is not None:
+        mx.random.seed(config.seed)
+
+    env = PendulumVectorEnv(n_envs=n_envs, max_steps=config.max_steps)
+    eval_env = PendulumEnv(max_steps=config.max_steps)  # eval stays scalar
+    buffer = ReplayBuffer(obs_dim=config.obs_dim, act_dim=config.act_dim, capacity=config.capacity)
+
+    actor = TD3Actor(
+        obs_dim=config.obs_dim, act_dim=config.act_dim,
+        hidden_dim=config.hidden_dim, max_action=config.max_action,
+    )
+    target_actor = TD3Actor(
+        obs_dim=config.obs_dim, act_dim=config.act_dim,
+        hidden_dim=config.hidden_dim, max_action=config.max_action,
+    )
+    target_actor.update(actor.parameters())
+
+    critic = TD3Critic(obs_dim=config.obs_dim, act_dim=config.act_dim, hidden_dim=config.hidden_dim)
+    target_critic = TD3Critic(obs_dim=config.obs_dim, act_dim=config.act_dim, hidden_dim=config.hidden_dim)
+    target_critic.update(critic.parameters())
+
+    actor_opt = optim.Adam(learning_rate=config.learning_rate)
+    critic_opt = optim.Adam(learning_rate=config.learning_rate)
+
+    c_grad_fn = nn.value_and_grad(critic, td3_critic_loss)
+    a_grad_fn = nn.value_and_grad(actor, td3_actor_loss)
+
+    fps = FPSTracker()
+    logger = MetricsLogger(config.log_path)
+    stopper = EarlyStopper(
+        config.target_return, config.target_patience, config.plateau_patience, config.min_delta
+    )
+
+    obs, state = env.reset()  # obs: (N, 3), state: (N, 2)
+    last_c_grad_norm = 0.0
+    last_a_grad_norm = 0.0
+
+    total_env_steps = 0
+    iteration = 0
+
+    while total_env_steps < config.total_steps:
+        iteration += 1
+        # --- Rollout (vectorized) ---
+        fps.begin("rollout")
+        if total_env_steps < config.warmup_steps:
+            actions = mx.random.uniform(
+                low=-config.max_action, high=config.max_action, shape=(n_envs, config.act_dim)
+            )
+        else:
+            raw_actions = actor(obs)  # (N, act_dim)
+            noise = mx.random.normal(raw_actions.shape) * config.exploration_noise
+            actions = mx.clip(raw_actions + noise, -config.max_action, config.max_action)
+
+        # Env step — returns pre_reset_state for Q-target bootstrapping
+        next_obs, next_state, reward, terminated, truncated, pre_reset_state = env.step(state, actions)
+        mx.eval(next_obs, next_state, reward, terminated, truncated, pre_reset_state)
+
+        # Store transitions: use pre_reset_obs for truncated envs
+        pre_reset_obs = mx.stack(
+            [mx.cos(pre_reset_state[:, 0]), mx.sin(pre_reset_state[:, 0]), pre_reset_state[:, 1]],
+            axis=-1,
+        )
+        done = terminated | truncated
+        store_next_obs = mx.where(done[:, None], pre_reset_obs, next_obs)
+
+        buffer.add_batch(obs, actions, reward, store_next_obs, terminated.astype(mx.float32))
+
+        obs, state = next_obs, next_state
+        total_env_steps += n_envs
+        fps.end("rollout", n_envs, next_obs, next_state)
+
+        # --- Update (N updates per iteration to maintain 1:1 ratio) ---
+        if buffer.size >= config.batch_size:
+            fps.begin("update")
+            for _ in range(n_envs):
+                o, a, r, no, d = buffer.sample(config.batch_size)
+
+                # 1. Critic update
+                c_loss, c_grads = c_grad_fn(
+                    critic, target_critic, target_actor, o, a, r, no, d,
+                    config.gamma, config.policy_noise, config.noise_clip, config.max_action,
+                )
+                c_grads, c_pre_clip_norm = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+                last_c_grad_norm = float(c_pre_clip_norm.item())
+                critic_opt.update(critic, c_grads)
+
+                # 2. Delayed actor + target update
+                if total_env_steps % config.policy_delay < n_envs:
+                    a_loss, a_grads = a_grad_fn(actor, critic, o)
+                    a_grads, a_pre_clip_norm = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+                    last_a_grad_norm = float(a_pre_clip_norm.item())
+                    actor_opt.update(actor, a_grads)
+
+                    soft_update(target_critic, critic, tau=config.tau)
+                    soft_update(target_actor, actor, tau=config.tau)
+
+                mx.eval(actor.parameters(), critic.parameters(), target_critic.parameters())
+
+            fps.end("update", n_envs)
+
+        # --- Logging ---
+        if total_env_steps % config.log_interval < n_envs or total_env_steps >= config.total_steps:
+            metrics = {"step": total_env_steps}
+
+            if buffer.size >= config.batch_size:
+                cm = _td3_critic_metrics(
+                    critic, target_critic, target_actor, o, a, r, no, d,
+                    config.gamma, config.policy_noise, config.noise_clip, config.max_action,
+                )
+                am = _td3_actor_metrics(actor, critic, o)
+                metrics.update(cm)
+                metrics.update(am)
+                metrics["critic_grad_norm"] = last_c_grad_norm
+
+                if total_env_steps % config.policy_delay < n_envs:
+                    metrics["actor_grad_norm"] = last_a_grad_norm
+
+            metrics["exploration_noise_std"] = config.exploration_noise
+
+            do_eval = total_env_steps % config.eval_interval < n_envs or total_env_steps >= config.total_steps
+            if do_eval:
+                eval_ret, eval_len = _eval_td3(actor, eval_env, config.eval_episodes)
+                metrics["eval_mean_return"] = eval_ret
+                metrics["eval_mean_length"] = eval_len
+
+            metrics.update(fps.metrics())
+
+            if do_eval and "eval_mean_return" in metrics:
+                should_stop = stopper.update(metrics["eval_mean_return"])
+                if should_stop:
+                    metrics["stopped_early"] = True
+                    metrics["stop_reason"] = stopper.stop_reason
+                    logger.log(metrics)
+                    print(f"[TD3 Step {total_env_steps:05d}] Early stopping: {stopper.stop_reason}"
+                          f" (eval_return={metrics['eval_mean_return']:.1f})")
+                    break
+
+            logger.log(metrics)
+            print(f"[TD3 Step {total_env_steps:05d}]"
+                  f" Eval: {metrics.get('eval_mean_return', 0):.1f}")
 
     logger.close()
     return actor, logger.history

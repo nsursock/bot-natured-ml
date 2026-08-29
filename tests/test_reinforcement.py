@@ -42,7 +42,9 @@ from bot_natured_ml.reinforcement import (
     train_ppo,
     train_ppo_vectorized,
     train_sac,
+    train_sac_vectorized,
     train_td3,
+    train_td3_vectorized,
 )
 
 
@@ -434,6 +436,95 @@ class TestReplayBuffer:
         assert r.shape == (8, 1)
         assert no.shape == (8, 4)
         assert d.shape == (8, 1)
+
+
+class TestReplayBufferAddBatch:
+    def test_n1_matches_add(self):
+        """add_batch with N=1 produces same buffer state as add."""
+        buf_b = ReplayBuffer(obs_dim=4, act_dim=1, capacity=10)
+        buf_s = ReplayBuffer(obs_dim=4, act_dim=1, capacity=10)
+
+        for i in range(5):
+            obs = mx.array([float(i), 0.0, 0.0, 0.0])
+            act = mx.array([float(i)])
+            nobs = mx.array([float(i + 1), 0.0, 0.0, 0.0])
+            # batched
+            buf_b.add_batch(obs[None], act[None], mx.array([float(i)]), nobs[None], mx.array([False]))
+            # scalar
+            buf_s.add(obs, act, float(i), nobs, False)
+
+        assert buf_b.size == buf_s.size == 5
+        assert buf_b.ptr == buf_s.ptr
+        for i in range(5):
+            assert mx.allclose(buf_b.obs[i], buf_s.obs[i]).item()
+            assert mx.allclose(buf_b.actions[i], buf_s.actions[i]).item()
+            assert buf_b.rewards[i] == buf_s.rewards[i]
+            assert buf_b.dones[i] == buf_s.dones[i]
+
+    @pytest.mark.parametrize("n_envs", [1, 2, 8, 64])
+    def test_size_after_batch(self, n_envs):
+        """add_batch increments size by N."""
+        buf = ReplayBuffer(obs_dim=3, act_dim=1, capacity=100)
+        obs = mx.zeros((n_envs, 3))
+        act = mx.zeros((n_envs, 1))
+        rew = mx.ones((n_envs,))
+        nobs = mx.zeros((n_envs, 3))
+        done = mx.zeros((n_envs,))
+        buf.add_batch(obs, act, rew, nobs, done)
+        assert buf.size == n_envs
+
+    def test_wraparound(self):
+        """add_batch wraps around capacity correctly."""
+        cap = 10
+        buf = ReplayBuffer(obs_dim=2, act_dim=1, capacity=cap)
+        # Fill 8 slots individually
+        for i in range(8):
+            buf.add(mx.array([float(i), 0.0]), mx.array([float(i)]), float(i), mx.array([float(i), 0.0]), False)
+        # Now add_batch of 5 — should wrap: slots 8,9,0,1,2
+        obs = mx.array([[100.0, 0.0], [101.0, 0.0], [102.0, 0.0], [103.0, 0.0], [104.0, 0.0]])
+        act = mx.array([[100.0], [101.0], [102.0], [103.0], [104.0]])
+        rew = mx.array([100.0, 101.0, 102.0, 103.0, 104.0])
+        nobs = mx.array([[200.0, 0.0], [201.0, 0.0], [202.0, 0.0], [203.0, 0.0], [204.0, 0.0]])
+        done = mx.array([False, True, False, True, False])
+        buf.add_batch(obs, act, rew, nobs, done)
+
+        assert buf.size == cap  # full
+        assert buf.ptr == 3  # 8 + 5 = 13, 13 % 10 = 3
+        # Check wrapped data
+        assert mx.allclose(buf.obs[8], mx.array([100.0, 0.0])).item()
+        assert mx.allclose(buf.obs[9], mx.array([101.0, 0.0])).item()
+        assert mx.allclose(buf.obs[0], mx.array([102.0, 0.0])).item()  # wrapped
+        assert mx.allclose(buf.obs[1], mx.array([103.0, 0.0])).item()  # wrapped
+        assert mx.allclose(buf.obs[2], mx.array([104.0, 0.0])).item()  # wrapped
+        assert buf.dones[9] == 1.0  # done=True at index 9
+        assert buf.dones[8] == 0.0
+
+    def test_batch_then_sample_matches_iterative(self):
+        """Sampling after add_batch returns same data as after iterative add."""
+        cap = 200
+        n = 64
+
+        # Batched buffer
+        buf_b = ReplayBuffer(obs_dim=3, act_dim=1, capacity=cap)
+        obs = mx.random.uniform(shape=(n, 3))
+        act = mx.random.uniform(shape=(n, 1))
+        rew = mx.random.uniform(shape=(n,))
+        nobs = mx.random.uniform(shape=(n, 3))
+        done = mx.random.uniform(shape=(n,)) > 0.5
+        buf_b.add_batch(obs, act, rew, nobs, done)
+
+        # Iterative buffer
+        buf_s = ReplayBuffer(obs_dim=3, act_dim=1, capacity=cap)
+        for i in range(n):
+            buf_s.add(obs[i], act[i], float(rew[i]), nobs[i], bool(done[i]))
+
+        assert buf_b.size == buf_s.size == n
+        # All entries should match
+        for i in range(n):
+            assert mx.allclose(buf_b.obs[i], buf_s.obs[i]).item()
+            assert mx.allclose(buf_b.actions[i], buf_s.actions[i]).item()
+            assert abs(buf_b.rewards[i] - buf_s.rewards[i]) < 1e-6
+            assert abs(buf_b.dones[i] - buf_s.dones[i]) < 1e-6
 
 
 # ------------------------------------------------------------------------------
@@ -1401,5 +1492,98 @@ class TestPpoVectorized:
             seed=0,
         )
         assert len(metrics) < 100
+        assert metrics[-1].get("stopped_early") is True
+        assert metrics[-1].get("stop_reason") == "target"
+
+
+# ------------------------------------------------------------------------------
+# Vectorized SAC smoke tests
+# ------------------------------------------------------------------------------
+
+class TestSacVectorized:
+    @pytest.mark.parametrize("n_envs", [1, 2, 8, 64])
+    def test_smoke_runs_and_produces_finite_metrics(self, n_envs):
+        """Vectorized SAC runs to completion with finite metrics at various N."""
+        total_steps = max(500, n_envs * 16)
+        actor, metrics = train_sac_vectorized(
+            total_steps=total_steps, n_envs=n_envs, batch_size=32,
+            warmup_steps=max(100, n_envs * 4),
+            log_interval=total_steps, eval_interval=total_steps,
+            eval_episodes=2, seed=0,
+        )
+        assert len(metrics) >= 1
+        m = metrics[0]
+        for k in ["q1_loss", "q2_loss", "actor_loss", "alpha_loss"]:
+            assert math.isfinite(m[k]), f"NaN/Inf in {k} at n_envs={n_envs}"
+        # Alpha should be positive and reasonable
+        assert m["alpha_value"] > 0
+
+    def test_preserves_truncation_bootstrap(self):
+        """Vectorized SAC with truncation (max_steps=20) must produce finite
+        Q-values and losses. This verifies the pre-reset next_obs fix."""
+        actor, metrics = train_sac_vectorized(
+            total_steps=500, n_envs=8, batch_size=32, max_steps=20,
+            warmup_steps=100, log_interval=500, eval_interval=500,
+            eval_episodes=2, seed=0,
+        )
+        m = metrics[0]
+        assert math.isfinite(m["q1_loss"])
+        assert math.isfinite(m["target_q_value"])
+        assert math.isfinite(m["mean_q_value"])
+
+    def test_early_stopping_works(self):
+        """Early stopping triggers with a very low target."""
+        actor, metrics = train_sac_vectorized(
+            total_steps=10000, n_envs=8, batch_size=32,
+            warmup_steps=100, log_interval=200, eval_interval=200,
+            eval_episodes=1, target_return=-10000.0, target_patience=1,
+            min_delta=0.1, seed=0,
+        )
+        assert metrics[-1].get("stopped_early") is True
+        assert metrics[-1].get("stop_reason") == "target"
+
+
+# ------------------------------------------------------------------------------
+# Vectorized TD3 smoke tests
+# ------------------------------------------------------------------------------
+
+class TestTd3Vectorized:
+    @pytest.mark.parametrize("n_envs", [1, 2, 8, 64])
+    def test_smoke_runs_and_produces_finite_metrics(self, n_envs):
+        """Vectorized TD3 runs to completion with finite metrics at various N."""
+        total_steps = max(500, n_envs * 16)
+        actor, metrics = train_td3_vectorized(
+            total_steps=total_steps, n_envs=n_envs, batch_size=32,
+            warmup_steps=max(100, n_envs * 4),
+            log_interval=total_steps, eval_interval=total_steps,
+            eval_episodes=2, seed=0,
+        )
+        assert len(metrics) >= 1
+        m = metrics[0]
+        for k in ["q1_loss", "q2_loss", "actor_loss"]:
+            assert math.isfinite(m[k]), f"NaN/Inf in {k} at n_envs={n_envs}"
+        assert math.isfinite(m["twin_q_diff"])
+
+    def test_preserves_truncation_bootstrap(self):
+        """Vectorized TD3 with truncation (max_steps=20) must produce finite
+        Q-values and losses."""
+        actor, metrics = train_td3_vectorized(
+            total_steps=500, n_envs=8, batch_size=32, max_steps=20,
+            warmup_steps=100, log_interval=500, eval_interval=500,
+            eval_episodes=2, seed=0,
+        )
+        m = metrics[0]
+        assert math.isfinite(m["q1_loss"])
+        assert math.isfinite(m["target_q_mean"])
+        assert math.isfinite(m["mean_q1_value"])
+
+    def test_early_stopping_works(self):
+        """Early stopping triggers with a very low target."""
+        actor, metrics = train_td3_vectorized(
+            total_steps=10000, n_envs=8, batch_size=32,
+            warmup_steps=100, log_interval=200, eval_interval=200,
+            eval_episodes=1, target_return=-10000.0, target_patience=1,
+            min_delta=0.1, seed=0,
+        )
         assert metrics[-1].get("stopped_early") is True
         assert metrics[-1].get("stop_reason") == "target"
