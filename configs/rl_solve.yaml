@@ -1,0 +1,85 @@
+# Tuned config aimed at *solving* each environment:
+#   PPO  -> CartPole  (target: 475+ for 3 consecutive evals)
+#   SAC  -> Pendulum  (target: -50+ for 3 consecutive evals)
+#   TD3  -> Pendulum  (target: -50+ for 3 consecutive evals)
+#
+# PPO hits 500 but is unstable (collapses to 0 between peaks). Lower LR +
+# more epochs to stabilize. SAC/TD3 need 20k steps to reach -50.
+
+ppo:
+  epochs: 800
+  steps_per_epoch: 512
+  sgd_epochs: 4
+  learning_rate: 0.0002       # lower for stability
+  clip_eps: 0.2
+  gamma: 0.99
+  gae_lambda: 0.95
+  obs_dim: 4
+  num_actions: 2
+  hidden_dim: 64
+  seed: 42
+  lr_schedule: linear
+  max_grad_norm: 0.5
+  eval_interval: 20
+  eval_episodes: 10
+  max_steps: 500
+  target_return: 475
+  patience: 3
+  min_delta: 5.0
+  log_path: null
+
+sac:
+  total_steps: 20000
+  batch_size: 64
+  alpha: 0.2
+  learning_rate: 0.001
+  gamma: 0.99
+  tau: 0.005
+  capacity: 50000
+  obs_dim: 3
+  act_dim: 1
+  hidden_dim: 64
+  max_action: 2.0
+  warmup_steps: 1000
+  log_interval: 2000
+  seed: 42
+  learnable_alpha: true
+  alpha_lr: 0.0003
+  target_entropy: null
+  max_grad_norm_actor: 1.0
+  max_grad_norm_critic: 1.0
+  eval_interval: 2000
+  eval_episodes: 10
+  max_steps: 200
+  target_return: -50
+  patience: 3
+  min_delta: 5.0
+  log_path: null
+
+td3:
+  total_steps: 20000
+  batch_size: 64
+  policy_delay: 2
+  learning_rate: 0.001
+  gamma: 0.99
+  tau: 0.005
+  capacity: 50000
+  obs_dim: 3
+  act_dim: 1
+  hidden_dim: 64
+  max_action: 2.0
+  warmup_steps: 1000
+  policy_noise: 0.2
+  noise_clip: 0.5
+  exploration_noise: 0.1
+  log_interval: 2000
+  seed: 42
+  max_grad_norm_actor: 1.0
+  max_grad_norm_critic: 1.0
+  eval_interval: 2000
+  eval_episodes: 10
+  max_steps: 200
+  target_return: -50
+  patience: 3
+  min_delta: 5.0
+  log_path: null

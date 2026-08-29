@@ -1,0 +1,283 @@
+"""Proximal Policy Optimization (PPO) in MLX for discrete control (CartPole).
+
+Tracks 12 diagnostic metrics per epoch:
+  eval_mean_return, eval_mean_length, policy_loss, value_loss,
+  policy_entropy, approx_kl, clip_fraction, explained_variance,
+  advantage_mean, advantage_std, actor_grad_norm, critic_grad_norm,
+  learning_rate, sps_total, sps_rollout, sps_update.
+"""
+
+import math
+import mlx.core as mx
+import mlx.nn as nn
+import mlx.optimizers as optim
+from dataclasses import replace
+
+from ..common import (
+    EarlyStopper,
+    FPSTracker,
+    MetricsLogger,
+    clip_grad_norm,
+    explained_variance,
+    sub_grad_norm,
+)
+from ..config import PPOConfig
+from ..envs import CartPoleEnv
+
+
+class ActorCritic(nn.Module):
+    def __init__(self, obs_dim: int, num_actions: int, hidden_dim: int = 64):
+        super().__init__()
+        self.fc1 = nn.Linear(obs_dim, hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, hidden_dim)
+        self.actor = nn.Linear(hidden_dim, num_actions)
+        self.critic = nn.Linear(hidden_dim, 1)
+
+    def __call__(self, x: mx.array):
+        h = nn.relu(self.fc1(x))
+        h = nn.relu(self.fc2(h))
+        logits = self.actor(h)
+        value = self.critic(h)
+        return logits, value.squeeze(-1)
+
+
+def compute_gae(rewards, values, dones, gamma=0.99, gae_lambda=0.95):
+    advantages = []
+    gae = 0.0
+    for t in reversed(range(len(rewards))):
+        next_value = values[t + 1] if t + 1 < len(values) else 0.0
+        delta = rewards[t] + gamma * next_value * (1.0 - float(dones[t])) - values[t]
+        gae = delta + gamma * gae_lambda * (1.0 - float(dones[t])) * gae
+        advantages.insert(0, gae)
+
+    adv_array = mx.array(advantages)
+    returns = adv_array + mx.array(values[:-1])
+    adv_mean = float(adv_array.mean().item())
+    adv_std = float(adv_array.std().item())
+    adv_array = (adv_array - adv_array.mean()) / (adv_array.std() + 1e-8)
+    return returns, adv_array, adv_mean, adv_std
+
+
+def ppo_loss(model, obs, actions, old_log_probs, returns, advantages, clip_eps=0.2):
+    logits, values = model(obs)
+    log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    action_log_probs = log_probs[mx.arange(actions.shape[0]), actions]
+
+    ratios = mx.exp(action_log_probs - old_log_probs)
+    surr1 = ratios * advantages
+    surr2 = mx.clip(ratios, 1.0 - clip_eps, 1.0 + clip_eps) * advantages
+
+    actor_loss = -mx.minimum(surr1, surr2).mean()
+    critic_loss = 0.5 * ((values - returns) ** 2).mean()
+    return actor_loss + 0.5 * critic_loss
+
+
+def _compute_ppo_metrics(model, obs, actions, old_log_probs, returns, advantages, clip_eps):
+    """Extra forward pass to compute diagnostic metrics (cheap inference)."""
+    logits, values = model(obs)
+    log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    action_log_probs = log_probs[mx.arange(actions.shape[0]), actions]
+
+    ratios = mx.exp(action_log_probs - old_log_probs)
+    approx_kl = (old_log_probs - action_log_probs).mean()
+    clip_frac = (mx.abs(ratios - 1.0) > clip_eps).astype(mx.float32).mean()
+
+    probs = mx.softmax(logits)
+    entropy = -(probs * log_probs).sum(axis=-1).mean()
+
+    actor_loss = -mx.minimum(
+        ratios * advantages,
+        mx.clip(ratios, 1.0 - clip_eps, 1.0 + clip_eps) * advantages,
+    ).mean()
+    critic_loss = 0.5 * ((values - returns) ** 2).mean()
+    ev = explained_variance(returns, values)
+
+    return {
+        "policy_loss": float(actor_loss.item()),
+        "value_loss": float(critic_loss.item()),
+        "policy_entropy": float(entropy.item()),
+        "approx_kl": float(approx_kl.item()),
+        "clip_fraction": float(clip_frac.item()),
+        "explained_variance": float(ev.item()),
+    }
+
+
+def _eval_ppo(model, env, n_episodes: int) -> tuple[float, float]:
+    """Run deterministic (greedy) eval episodes. Returns (mean_return, mean_length)."""
+    returns, lengths = [], []
+    for _ in range(n_episodes):
+        obs = env.reset()
+        ep_return, ep_length = 0.0, 0
+        done = False
+        while not done:
+            logits, _ = model(obs[None, :])
+            action = int(mx.argmax(logits[0]).item())
+            obs, reward, terminated, truncated = env.step(obs, action)
+            done = terminated or truncated
+            ep_return += reward
+            ep_length += 1
+        returns.append(ep_return)
+        lengths.append(ep_length)
+    return sum(returns) / len(returns), sum(lengths) / len(lengths)
+
+
+def _lr_schedule(current_lr: float, epoch: int, total_epochs: int, schedule: str) -> float:
+    """Compute LR for the current epoch given the schedule type."""
+    if schedule == "constant" or total_epochs <= 0:
+        return current_lr
+    progress = epoch / total_epochs
+    if schedule == "linear":
+        return current_lr * (1.0 - progress)
+    if schedule == "cosine":
+        return current_lr * 0.5 * (1.0 + math.cos(math.pi * progress))
+    return current_lr
+
+
+def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic, list[dict]]:
+    """Train a PPO agent on CartPole.
+
+    Parameters
+    ----------
+    config : PPOConfig
+        Full hyperparameter config. If ``None``, defaults are used.
+    **overrides
+        Convenience kwargs that override fields on ``config``.
+
+    Returns
+    -------
+    (model, metrics_history)
+        ``metrics_history`` is a list of per-epoch metric dicts.
+    """
+    if config is None:
+        config = PPOConfig()
+    if overrides:
+        config = replace(config, **overrides)
+
+    if config.seed is not None:
+        mx.random.seed(config.seed)
+
+    env = CartPoleEnv(max_steps=config.max_steps)
+    eval_env = CartPoleEnv(max_steps=config.max_steps)
+    model = ActorCritic(
+        obs_dim=config.obs_dim, num_actions=config.num_actions, hidden_dim=config.hidden_dim
+    )
+    optimizer = optim.Adam(learning_rate=config.learning_rate)
+
+    loss_and_grad_fn = nn.value_and_grad(model, ppo_loss)
+    fps = FPSTracker()
+    logger = MetricsLogger(config.log_path)
+    stopper = EarlyStopper(config.target_return, config.patience, config.min_delta)
+
+    for epoch in range(config.epochs):
+        # --- LR schedule ---
+        current_lr = _lr_schedule(
+            config.learning_rate, epoch, config.epochs, config.lr_schedule
+        )
+        optimizer.learning_rate = current_lr
+
+        # --- Rollout ---
+        obs_buf, act_buf, rew_buf, val_buf, done_buf, logp_buf = [], [], [], [], [], []
+        obs = env.reset()
+        ep_returns, current_ep_return = [], 0.0
+
+        fps.begin("rollout")
+        for _ in range(config.steps_per_epoch):
+            logits, value = model(obs[None, :])
+            logits, value = logits[0], value[0]
+
+            action = int(mx.random.categorical(logits).item())
+            log_prob = (logits - mx.logsumexp(logits))[action]
+
+            next_obs, reward, terminated, truncated = env.step(obs, action)
+            # Reset on either termination or truncation, but only terminated
+            # should zero the GAE bootstrap (truncation is artificial).
+            done = terminated or truncated
+
+            obs_buf.append(obs)
+            act_buf.append(action)
+            rew_buf.append(reward)
+            val_buf.append(float(value.item()))
+            done_buf.append(terminated)  # bootstrap zeroing: terminated only
+            logp_buf.append(log_prob)
+
+            current_ep_return += reward
+            obs = env.reset() if done else next_obs
+
+            if done:
+                ep_returns.append(current_ep_return)
+                current_ep_return = 0.0
+        fps.end("rollout", config.steps_per_epoch, model.parameters())
+
+        # Bootstrapping last value
+        _, last_val = model(obs[None, :])
+        val_buf.append(float(last_val[0].item()))
+
+        returns, advantages, adv_mean, adv_std = compute_gae(
+            rew_buf, val_buf, done_buf, config.gamma, config.gae_lambda
+        )
+
+        obs_tensor = mx.stack(obs_buf)
+        act_tensor = mx.array(act_buf)
+        logp_tensor = mx.stack(logp_buf)
+
+        # --- SGD updates ---
+        fps.begin("update")
+        for _ in range(config.sgd_epochs):
+            loss, grads = loss_and_grad_fn(
+                model, obs_tensor, act_tensor, logp_tensor, returns, advantages, config.clip_eps
+            )
+            grads, _ = clip_grad_norm(grads, config.max_grad_norm)
+            optimizer.update(model, grads)
+            mx.eval(model.parameters(), optimizer.state)
+        fps.end("update", config.sgd_epochs)
+
+        # --- Metrics ---
+        metrics = _compute_ppo_metrics(
+            model, obs_tensor, act_tensor, logp_tensor, returns, advantages, config.clip_eps
+        )
+
+        # Grad norms (compute before clipping was applied — recompute raw grads)
+        _, raw_grads = loss_and_grad_fn(
+            model, obs_tensor, act_tensor, logp_tensor, returns, advantages, config.clip_eps
+        )
+        metrics["actor_grad_norm"] = float(sub_grad_norm(raw_grads, "actor").item())
+        metrics["critic_grad_norm"] = float(sub_grad_norm(raw_grads, "critic").item())
+
+        metrics["advantage_mean"] = adv_mean
+        metrics["advantage_std"] = adv_std
+        metrics["learning_rate"] = current_lr
+
+        # --- Eval ---
+        do_eval = (epoch + 1) % config.eval_interval == 0 or epoch == 0
+        if do_eval:
+            eval_return, eval_length = _eval_ppo(model, eval_env, config.eval_episodes)
+            metrics["eval_mean_return"] = eval_return
+            metrics["eval_mean_length"] = eval_length
+
+        # --- SPS ---
+        metrics.update(fps.metrics())
+        metrics["epoch"] = epoch + 1
+
+        # --- Early stopping ---
+        if do_eval and "eval_mean_return" in metrics:
+            should_stop = stopper.update(metrics["eval_mean_return"])
+            if should_stop:
+                metrics["stopped_early"] = True
+                metrics["stop_reason"] = stopper.stop_reason
+                logger.log(metrics)
+                print(f"[PPO Epoch {epoch + 1:03d}] Early stopping: {stopper.stop_reason}"
+                      f" (eval_return={metrics['eval_mean_return']:.1f})")
+                break
+
+        logger.log(metrics)
+
+        if (epoch + 1) % 20 == 0 or epoch == 0:
+            avg_ret = sum(ep_returns) / max(len(ep_returns), 1)
+            ev_str = f" Eval: {metrics.get('eval_mean_return', 0):.1f}"
+            print(f"[PPO Epoch {epoch + 1:03d}] Avg Return: {avg_ret:.2f}{ev_str}")
+    else:
+        # Loop completed without early stop
+        pass
+
+    logger.close()
+    return model, logger.history

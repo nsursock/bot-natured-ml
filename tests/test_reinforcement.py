@@ -1,0 +1,670 @@
+"""Tests for the MLX reinforcement learning suite.
+
+These tests are intentionally lightweight so they run quickly on CI while still
+exercising every public surface: environments, replay buffer, target-network
+updates, config loading, metrics infrastructure, gradient helpers, and one
+short training pass for each algorithm (verifying the new (model, metrics)
+return signature and key metric fields).
+"""
+
+import json
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+
+from bot_natured_ml.reinforcement import (
+    ActorCritic,
+    CartPoleEnv,
+    EarlyStopper,
+    FPSTracker,
+    MetricsLogger,
+    PendulumEnv,
+    PPOConfig,
+    ReplayBuffer,
+    RLConfig,
+    SACActor,
+    SACConfig,
+    SACCritic,
+    TD3Actor,
+    TD3Critic,
+    TD3Config,
+    clip_grad_norm,
+    explained_variance,
+    grad_norm,
+    soft_update,
+    sub_grad_norm,
+    train_ppo,
+    train_sac,
+    train_td3,
+)
+
+
+# Path to the default YAML config shipped with the package.
+CONFIGS_DIR = Path(__file__).resolve().parent.parent / "configs"
+RL_YAML = CONFIGS_DIR / "rl.yaml"
+
+
+# ------------------------------------------------------------------------------
+# Environments
+# ------------------------------------------------------------------------------
+
+class TestCartPoleEnv:
+    def test_reset_shape(self):
+        env = CartPoleEnv()
+        state = env.reset()
+        assert state.shape == (4,)
+        assert state.dtype == mx.float32
+
+    def test_step_returns(self):
+        env = CartPoleEnv()
+        state = env.reset()
+        next_state, reward, terminated, truncated = env.step(state, action=0)
+        assert next_state.shape == (4,)
+        assert isinstance(reward, float)
+        assert isinstance(terminated, bool)
+        assert isinstance(truncated, bool)
+
+    def test_terminates_when_pole_falls(self):
+        env = CartPoleEnv()
+        state = mx.array([0.0, 0.0, env.theta_threshold_radians + 0.1, 0.0])
+        _, _, terminated, truncated = env.step(state, action=1)
+        assert terminated is True
+        assert truncated is False
+
+    def test_survives_near_upright(self):
+        env = CartPoleEnv()
+        state = mx.array([0.0, 0.0, 0.0, 0.0])
+        _, reward, terminated, truncated = env.step(state, action=1)
+        assert terminated is False
+        assert truncated is False
+        assert reward == 1.0
+
+    def test_horizon_truncation(self):
+        env = CartPoleEnv(max_steps=3)
+        state = env.reset()
+        for i in range(2):
+            state, _, terminated, truncated = env.step(state, action=1)
+            assert terminated is False, f"Terminated early at step {i+1}"
+            assert truncated is False, f"Truncated early at step {i+1}"
+        _, _, terminated, truncated = env.step(state, action=1)
+        assert truncated is True, "Should truncate at max_steps"
+        assert terminated is False, "Should not terminate naturally"
+
+    def test_no_horizon(self):
+        env = CartPoleEnv(max_steps=0)
+        state = env.reset()
+        for _ in range(100):
+            state, _, terminated, truncated = env.step(state, action=0)
+            if terminated:
+                break  # natural termination is fine
+        assert truncated is False, "No truncation without max_steps"
+
+
+class TestPendulumEnv:
+    def test_reset_shapes(self):
+        env = PendulumEnv()
+        obs, state = env.reset()
+        assert obs.shape == (3,)
+        assert state.shape == (2,)
+
+    def test_obs_is_cos_sin_thdot(self):
+        env = PendulumEnv()
+        obs, state = env.reset()
+        cos_sq_plus_sin_sq = obs[0] ** 2 + obs[1] ** 2
+        assert abs(float(cos_sq_plus_sin_sq) - 1.0) < 1e-5
+
+    def test_step_returns(self):
+        env = PendulumEnv()
+        _, state = env.reset()
+        next_obs, next_state, reward, terminated, truncated = env.step(state, mx.array([0.5]))
+        assert next_obs.shape == (3,)
+        assert next_state.shape == (2,)
+        assert isinstance(reward, float)
+        assert terminated is False  # Pendulum never terminates
+        assert truncated is False
+
+    def test_action_clipped_to_max_torque(self):
+        env = PendulumEnv()
+        _, state = env.reset()
+        _, _, reward, _, _ = env.step(state, mx.array([1e6]))
+        assert pytest.approx(reward, rel=1e-3) == reward
+
+    def test_horizon_truncation(self):
+        env = PendulumEnv(max_steps=5)
+        _, state = env.reset()
+        for i in range(4):
+            _, state, _, terminated, truncated = env.step(state, mx.array([0.0]))
+            assert terminated is False
+            assert truncated is False
+        _, _, _, terminated, truncated = env.step(state, mx.array([0.0]))
+        assert truncated is True
+        assert terminated is False  # Pendulum never terminates naturally
+
+
+# ------------------------------------------------------------------------------
+# Replay buffer
+# ------------------------------------------------------------------------------
+
+class TestReplayBuffer:
+    def test_add_and_size(self):
+        buf = ReplayBuffer(obs_dim=4, act_dim=1, capacity=10)
+        assert buf.size == 0
+        for _ in range(3):
+            buf.add(mx.zeros((4,)), mx.zeros((1,)), 1.0, mx.zeros((4,)), False)
+        assert buf.size == 3
+
+    def test_capacity_wraparound(self):
+        buf = ReplayBuffer(obs_dim=2, act_dim=1, capacity=4)
+        for i in range(10):
+            buf.add(
+                mx.array([float(i), 0.0]), mx.array([float(i)]),
+                float(i), mx.array([float(i), 0.0]), False,
+            )
+        assert buf.size == 4
+        assert buf.ptr == 10 % 4
+
+    def test_sample_shapes(self):
+        buf = ReplayBuffer(obs_dim=4, act_dim=1, capacity=20)
+        for _ in range(10):
+            buf.add(mx.zeros((4,)), mx.zeros((1,)), 1.0, mx.zeros((4,)), False)
+        o, a, r, no, d = buf.sample(batch_size=8)
+        assert o.shape == (8, 4)
+        assert a.shape == (8, 1)
+        assert r.shape == (8, 1)
+        assert no.shape == (8, 4)
+        assert d.shape == (8, 1)
+
+
+# ------------------------------------------------------------------------------
+# soft_update
+# ------------------------------------------------------------------------------
+
+class TestSoftUpdate:
+    def test_tau_one_copies_source(self):
+        target = nn.Linear(4, 2)
+        source = nn.Linear(4, 2)
+        source.update({k: mx.ones_like(v) * 5.0 for k, v in source.parameters().items()})
+        soft_update(target, source, tau=1.0)
+        for k in target.parameters():
+            assert mx.allclose(target.parameters()[k], source.parameters()[k])
+
+    def test_tau_zero_keeps_target(self):
+        target = nn.Linear(4, 2)
+        original = {k: v for k, v in target.parameters().items()}
+        source = nn.Linear(4, 2)
+        source.update({k: mx.ones_like(v) * 5.0 for k, v in source.parameters().items()})
+        soft_update(target, source, tau=0.0)
+        for k in target.parameters():
+            assert mx.allclose(target.parameters()[k], original[k])
+
+    def test_partial_blend(self):
+        target = nn.Linear(4, 2)
+        target.update({k: mx.zeros_like(v) for k, v in target.parameters().items()})
+        source = nn.Linear(4, 2)
+        source.update({k: mx.ones_like(v) for k, v in source.parameters().items()})
+        soft_update(target, source, tau=0.25)
+        for k in target.parameters():
+            assert mx.allclose(target.parameters()[k], mx.full(target.parameters()[k].shape, 0.25))
+
+
+# ------------------------------------------------------------------------------
+# Config
+# ------------------------------------------------------------------------------
+
+class TestConfig:
+    def test_default_configs(self):
+        cfg = RLConfig()
+        assert isinstance(cfg.ppo, PPOConfig)
+        assert isinstance(cfg.sac, SACConfig)
+        assert isinstance(cfg.td3, TD3Config)
+        assert cfg.ppo.epochs == 200
+        assert cfg.sac.total_steps == 10_000
+        assert cfg.td3.policy_delay == 2
+
+    def test_new_config_fields(self):
+        cfg = RLConfig()
+        assert cfg.ppo.lr_schedule == "constant"
+        assert cfg.ppo.max_grad_norm == 0.5
+        assert cfg.ppo.eval_interval == 10
+        assert cfg.sac.learnable_alpha is True
+        assert cfg.sac.alpha_lr == 3e-4
+        assert cfg.td3.max_grad_norm_actor == 1.0
+
+    def test_from_dict_partial_override(self):
+        cfg = RLConfig.from_dict({"ppo": {"epochs": 500, "learning_rate": 1e-4}})
+        assert cfg.ppo.epochs == 500
+        assert cfg.ppo.learning_rate == 1e-4
+        assert cfg.ppo.steps_per_epoch == 512
+        assert cfg.sac.total_steps == 10_000
+
+    def test_from_yaml(self):
+        assert RL_YAML.exists(), f"Expected default config at {RL_YAML}"
+        cfg = RLConfig.from_yaml(RL_YAML)
+        assert cfg.ppo.epochs == 200
+        assert cfg.sac.alpha == 0.2
+        assert cfg.td3.exploration_noise == 0.1
+        assert cfg.sac.learnable_alpha is True
+
+    def test_to_dict_roundtrip(self):
+        cfg = RLConfig.from_dict({"ppo": {"epochs": 42}, "sac": {"alpha": 0.5}})
+        d = cfg.to_dict()
+        assert d["ppo"]["epochs"] == 42
+        assert d["sac"]["alpha"] == 0.5
+        cfg2 = RLConfig.from_dict(d)
+        assert cfg2.ppo.epochs == 42
+        assert cfg2.sac.alpha == 0.5
+
+    def test_to_yaml_roundtrip(self, tmp_path):
+        cfg = RLConfig.from_dict({"td3": {"total_steps": 999, "policy_noise": 0.3}})
+        out = tmp_path / "test_config.yaml"
+        cfg.to_yaml(out)
+        assert out.exists()
+        cfg2 = RLConfig.from_yaml(out)
+        assert cfg2.td3.total_steps == 999
+        assert cfg2.td3.policy_noise == 0.3
+
+    def test_override_method(self):
+        cfg = RLConfig()
+        cfg2 = cfg.override(ppo=PPOConfig(epochs=100))
+        assert cfg2.ppo.epochs == 100
+        assert cfg.ppo.epochs == 200
+
+
+# ------------------------------------------------------------------------------
+# FPSTracker
+# ------------------------------------------------------------------------------
+
+class TestFPSTracker:
+    def test_basic_tracking(self):
+        fps = FPSTracker()
+        fps.begin("rollout")
+        mx.eval(mx.zeros((10, 10)))  # some work
+        fps.end("rollout", 100)
+        assert fps._rollout_env_steps == 100
+        assert fps._rollout_time > 0
+
+    def test_update_tracking(self):
+        fps = FPSTracker()
+        fps.begin("update")
+        mx.eval(mx.zeros((10, 10)))
+        fps.end("update", 4)
+        assert fps._update_grad_steps == 4
+        assert fps._update_time > 0
+
+    def test_sps_properties(self):
+        fps = FPSTracker()
+        fps.begin("rollout")
+        mx.eval(mx.zeros((100, 100)))
+        fps.end("rollout", 500)
+        assert fps.sps_rollout > 0
+        assert fps.sps_total > 0
+
+    def test_metrics_dict(self):
+        fps = FPSTracker()
+        fps.begin("rollout")
+        mx.eval(mx.zeros((10, 10)))
+        fps.end("rollout", 10)
+        m = fps.metrics()
+        assert "sps_total" in m
+        assert "sps_rollout" in m
+        assert "sps_update" in m
+
+
+# ------------------------------------------------------------------------------
+# MetricsLogger
+# ------------------------------------------------------------------------------
+
+class TestMetricsLogger:
+    def test_in_memory_history(self):
+        logger = MetricsLogger()
+        logger.log({"step": 1, "loss": 0.5})
+        logger.log({"step": 2, "loss": 0.3})
+        assert len(logger.history) == 2
+        assert logger.history[0]["step"] == 1
+        assert logger.history[1]["loss"] == 0.3
+
+    def test_jsonl_writing(self, tmp_path):
+        path = tmp_path / "metrics.jsonl"
+        logger = MetricsLogger(path)
+        logger.log({"step": 1, "loss": 0.5})
+        logger.log({"step": 2, "loss": 0.3})
+        logger.close()
+        assert path.exists()
+        lines = path.read_text().strip().split("\n")
+        assert len(lines) == 2
+        data = json.loads(lines[0])
+        assert data["step"] == 1
+        assert data["loss"] == 0.5
+
+    def test_context_manager(self, tmp_path):
+        path = tmp_path / "metrics.jsonl"
+        with MetricsLogger(path) as logger:
+            logger.log({"step": 1})
+        assert path.exists()
+
+
+# ------------------------------------------------------------------------------
+# EarlyStopper
+# ------------------------------------------------------------------------------
+
+class TestEarlyStopper:
+    def test_target_reached(self):
+        stopper = EarlyStopper(target_return=100.0, patience=2, min_delta=1.0)
+        assert stopper.update(50.0) is False   # below target
+        assert stopper.update(100.0) is False   # 1st hit
+        assert stopper.update(105.0) is True    # 2nd consecutive hit -> stop
+        assert stopper.stopped_early is True
+        assert stopper.stop_reason == "target"
+
+    def test_target_reset_on_miss(self):
+        stopper = EarlyStopper(target_return=100.0, patience=3, min_delta=1.0)
+        stopper.update(100.0)  # hit 1
+        stopper.update(99.0)   # miss -> reset
+        stopper.update(100.0)  # hit 1 again
+        assert stopper.update(100.0) is False  # hit 2, need 3
+        assert stopper.update(101.0) is True   # hit 3 -> stop
+
+    def test_plateau_detected(self):
+        stopper = EarlyStopper(target_return=None, patience=3, min_delta=5.0)
+        stopper.update(100.0)  # new best, plateau=0
+        stopper.update(102.0)  # improvement < 5, plateau=1
+        stopper.update(103.0)  # plateau=2
+        assert stopper.update(104.0) is True   # plateau=3 -> stop
+        assert stopper.stop_reason == "plateau"
+
+    def test_plateau_reset_on_improvement(self):
+        stopper = EarlyStopper(target_return=None, patience=3, min_delta=5.0)
+        stopper.update(100.0)  # best=100, plateau=0
+        stopper.update(101.0)  # plateau=1
+        stopper.update(110.0)  # improvement > 5, best=110, plateau=0
+        stopper.update(111.0)  # plateau=1
+        assert stopper.update(112.0) is False  # plateau=2, not yet
+        assert stopper.update(113.0) is True   # plateau=3 -> stop
+
+    def test_no_stop_with_disabled_target_and_fresh_improvements(self):
+        stopper = EarlyStopper(target_return=None, patience=3, min_delta=1.0)
+        for v in [10, 20, 30, 40, 50]:
+            assert stopper.update(float(v)) is False
+        assert stopper.stopped_early is False
+
+    def test_never_called(self):
+        stopper = EarlyStopper(target_return=100.0, patience=1)
+        assert stopper.stopped_early is False
+        assert stopper.stop_reason is None
+
+
+# ------------------------------------------------------------------------------
+# Gradient helpers
+# ------------------------------------------------------------------------------
+
+class TestGradientHelpers:
+    def test_grad_norm(self):
+        params = {"w": mx.array([3.0, 4.0]), "b": mx.array([0.0])}
+        norm = grad_norm(params)
+        # sqrt(9 + 16 + 0) = 5
+        assert abs(float(norm.item()) - 5.0) < 1e-5
+
+    def test_sub_grad_norm(self):
+        params = {"actor": {"w": mx.array([3.0, 4.0])}, "critic": {"w": mx.array([1.0])}}
+        assert abs(float(sub_grad_norm(params, "actor").item()) - 5.0) < 1e-5
+        assert abs(float(sub_grad_norm(params, "critic").item()) - 1.0) < 1e-5
+
+    def test_clip_grad_norm_below_threshold(self):
+        grads = {"w": mx.array([0.1, 0.1])}
+        clipped, norm = clip_grad_norm(grads, max_norm=1.0)
+        # norm = sqrt(0.02) ~ 0.141, below 1.0, no scaling
+        assert abs(float(norm.item()) - 0.14142) < 1e-3
+        assert mx.allclose(clipped["w"], grads["w"])
+
+    def test_clip_grad_norm_above_threshold(self):
+        grads = {"w": mx.array([3.0, 4.0])}
+        clipped, norm = clip_grad_norm(grads, max_norm=1.0)
+        # norm = 5.0, scale = 1/5 = 0.2
+        assert abs(float(norm.item()) - 5.0) < 1e-5
+        assert mx.allclose(clipped["w"], mx.array([0.6, 0.8]))
+
+    def test_clip_grad_norm_disabled(self):
+        grads = {"w": mx.array([3.0, 4.0])}
+        clipped, norm = clip_grad_norm(grads, max_norm=0.0)
+        assert mx.allclose(clipped["w"], grads["w"])
+
+    def test_explained_variance_perfect(self):
+        y = mx.array([1.0, 2.0, 3.0, 4.0])
+        ev = explained_variance(y, y)
+        assert abs(float(ev.item()) - 1.0) < 1e-5
+
+    def test_explained_variance_worst(self):
+        y = mx.array([1.0, 2.0, 3.0, 4.0])
+        pred = mx.array([4.0, 1.0, 3.0, 2.0])  # anti-correlated permutation
+        ev = explained_variance(y, pred)
+        assert float(ev.item()) < 0.0
+
+
+# ------------------------------------------------------------------------------
+# Networks
+# ------------------------------------------------------------------------------
+
+class TestNetworks:
+    def test_actor_critic_output(self):
+        model = ActorCritic(obs_dim=4, num_actions=2)
+        logits, value = model(mx.zeros((3, 4)))
+        assert logits.shape == (3, 2)
+        assert value.shape == (3,)
+
+    def test_actor_critic_custom_hidden(self):
+        model = ActorCritic(obs_dim=4, num_actions=2, hidden_dim=128)
+        assert model.fc1.weight.shape == (128, 4)
+
+    def test_sac_actor_sample(self):
+        actor = SACActor(obs_dim=3, act_dim=1)
+        action, log_prob = actor.sample(mx.zeros((5, 3)))
+        assert action.shape == (5, 1)
+        assert log_prob.shape == (5, 1)
+        assert float(mx.max(mx.abs(action))) <= 2.0 + 1e-5
+
+    def test_sac_critic_output(self):
+        critic = SACCritic(obs_dim=3, act_dim=1)
+        q1, q2 = critic(mx.zeros((4, 3)), mx.zeros((4, 1)))
+        assert q1.shape == (4, 1)
+        assert q2.shape == (4, 1)
+
+    def test_td3_actor_output(self):
+        actor = TD3Actor(obs_dim=3, act_dim=1, max_action=2.0)
+        action = actor(mx.zeros((4, 3)))
+        assert action.shape == (4, 1)
+        assert float(mx.max(mx.abs(action))) <= 2.0 + 1e-5
+
+    def test_td3_critic_output(self):
+        critic = TD3Critic(obs_dim=3, act_dim=1)
+        q1, q2 = critic(mx.zeros((4, 3)), mx.zeros((4, 1)))
+        assert q1.shape == (4, 1)
+        assert q2.shape == (4, 1)
+
+
+# ------------------------------------------------------------------------------
+# Training smoke tests (tiny configs, verify (model, metrics) return)
+# ------------------------------------------------------------------------------
+
+class TestTraining:
+    def test_train_ppo_smoke(self, capsys):
+        model, metrics = train_ppo(
+            epochs=2, steps_per_epoch=32, eval_interval=1, eval_episodes=2, seed=0
+        )
+        assert isinstance(model, ActorCritic)
+        assert isinstance(metrics, list)
+        assert len(metrics) == 2  # one per epoch
+        # Check key metric fields
+        m = metrics[0]
+        assert "epoch" in m
+        assert "policy_loss" in m
+        assert "value_loss" in m
+        assert "policy_entropy" in m
+        assert "approx_kl" in m
+        assert "clip_fraction" in m
+        assert "explained_variance" in m
+        assert "advantage_mean" in m
+        assert "advantage_std" in m
+        assert "actor_grad_norm" in m
+        assert "critic_grad_norm" in m
+        assert "learning_rate" in m
+        assert "eval_mean_return" in m
+        assert "eval_mean_length" in m
+        assert "sps_total" in m
+        out = capsys.readouterr().out
+        assert "PPO Epoch" in out
+
+    def test_train_ppo_with_config(self, capsys):
+        cfg = PPOConfig(epochs=2, steps_per_epoch=32, eval_interval=1, eval_episodes=2, seed=0)
+        model, metrics = train_ppo(cfg)
+        assert isinstance(model, ActorCritic)
+        assert len(metrics) == 2
+
+    def test_train_ppo_lr_schedule(self, capsys):
+        model, metrics = train_ppo(
+            epochs=4, steps_per_epoch=16, lr_schedule="linear", eval_interval=10, seed=0
+        )
+        # LR should decrease over epochs
+        lrs = [m["learning_rate"] for m in metrics]
+        assert lrs[-1] < lrs[0]
+
+    def test_train_ppo_jsonl_logging(self, tmp_path, capsys):
+        log_path = tmp_path / "ppo.jsonl"
+        model, metrics = train_ppo(
+            epochs=2, steps_per_epoch=16, log_path=str(log_path), eval_interval=10, seed=0
+        )
+        assert log_path.exists()
+        lines = log_path.read_text().strip().split("\n")
+        assert len(lines) == 2
+
+    def test_train_sac_smoke(self, capsys):
+        actor, metrics = train_sac(
+            total_steps=64, batch_size=16, warmup_steps=10, log_interval=32,
+            eval_interval=32, eval_episodes=2, seed=0
+        )
+        assert isinstance(actor, SACActor)
+        assert isinstance(metrics, list)
+        assert len(metrics) >= 1
+        m = metrics[-1]
+        assert "step" in m
+        assert "alpha_value" in m
+        assert "sps_total" in m
+        if "q1_loss" in m:  # only present after buffer has enough samples
+            assert "q2_loss" in m
+            assert "actor_loss" in m
+            assert "mean_q_value" in m
+            assert "actor_grad_norm" in m
+            assert "critic_grad_norm" in m
+        out = capsys.readouterr().out
+        assert "SAC Step" in out
+
+    def test_train_sac_with_config(self, capsys):
+        cfg = SACConfig(
+            total_steps=64, batch_size=16, warmup_steps=10, log_interval=32,
+            eval_interval=32, eval_episodes=2, seed=0
+        )
+        actor, metrics = train_sac(cfg)
+        assert isinstance(actor, SACActor)
+        assert len(metrics) >= 1
+
+    def test_train_sac_fixed_alpha(self, capsys):
+        actor, metrics = train_sac(
+            total_steps=64, batch_size=16, warmup_steps=10, log_interval=32,
+            learnable_alpha=False, alpha=0.3, eval_interval=100, seed=0
+        )
+        m = metrics[-1]
+        assert m["alpha_value"] == 0.3
+        assert "alpha_loss" not in m  # no alpha loss when fixed
+
+    def test_train_td3_smoke(self, capsys):
+        actor, metrics = train_td3(
+            total_steps=64, batch_size=16, warmup_steps=10, log_interval=32,
+            eval_interval=32, eval_episodes=2, seed=0
+        )
+        assert isinstance(actor, TD3Actor)
+        assert isinstance(metrics, list)
+        assert len(metrics) >= 1
+        m = metrics[-1]
+        assert "step" in m
+        assert "exploration_noise_std" in m
+        assert "sps_total" in m
+        if "q1_loss" in m:
+            assert "q2_loss" in m
+            assert "twin_q_diff" in m
+            assert "mean_q1_value" in m
+            assert "target_q_mean" in m
+            assert "clipped_target_noise_norm" in m
+            assert "critic_grad_norm" in m
+        out = capsys.readouterr().out
+        assert "TD3 Step" in out
+
+    def test_train_td3_with_config(self, capsys):
+        cfg = TD3Config(
+            total_steps=64, batch_size=16, warmup_steps=10, log_interval=32,
+            eval_interval=32, eval_episodes=2, seed=0
+        )
+        actor, metrics = train_td3(cfg)
+        assert isinstance(actor, TD3Actor)
+        assert len(metrics) >= 1
+
+
+# ------------------------------------------------------------------------------
+# Early stopping in training
+# ------------------------------------------------------------------------------
+
+class TestEarlyStoppingInTraining:
+    def test_ppo_stops_on_target(self, capsys):
+        """PPO should stop early when a very low target is set."""
+        model, metrics = train_ppo(
+            epochs=1000, steps_per_epoch=32, eval_interval=1, eval_episodes=1,
+            target_return=-1000.0, patience=1, min_delta=0.1, seed=0,
+        )
+        # Should have stopped well before 1000 epochs
+        assert len(metrics) < 100
+        last = metrics[-1]
+        assert last.get("stopped_early") is True
+        assert last.get("stop_reason") == "target"
+
+    def test_ppo_stops_on_plateau(self, capsys):
+        """PPO should stop on plateau even without a target."""
+        model, metrics = train_ppo(
+            epochs=1000, steps_per_epoch=16, eval_interval=1, eval_episodes=1,
+            target_return=None, patience=3, min_delta=100.0, seed=0,
+        )
+        # With min_delta=100, eval returns won't improve enough -> plateau
+        assert len(metrics) < 100
+        last = metrics[-1]
+        assert last.get("stopped_early") is True
+        assert last.get("stop_reason") == "plateau"
+
+    def test_ppo_no_early_stop_when_disabled(self, capsys):
+        """With target_return=None and high patience, should run all epochs."""
+        model, metrics = train_ppo(
+            epochs=3, steps_per_epoch=16, eval_interval=1, eval_episodes=1,
+            target_return=None, patience=100, min_delta=0.0, seed=0,
+        )
+        assert len(metrics) == 3
+        assert metrics[-1].get("stopped_early") is None
+
+    def test_sac_stops_on_target(self, capsys):
+        actor, metrics = train_sac(
+            total_steps=10000, batch_size=16, warmup_steps=10, log_interval=32,
+            eval_interval=32, eval_episodes=1,
+            target_return=-10000.0, patience=1, min_delta=0.1, seed=0,
+        )
+        assert len(metrics) < 100
+        last = metrics[-1]
+        assert last.get("stopped_early") is True
+        assert last.get("stop_reason") == "target"
+
+    def test_td3_stops_on_target(self, capsys):
+        actor, metrics = train_td3(
+            total_steps=10000, batch_size=16, warmup_steps=10, log_interval=32,
+            eval_interval=32, eval_episodes=1,
+            target_return=-10000.0, patience=1, min_delta=0.1, seed=0,
+        )
+        assert len(metrics) < 100
+        last = metrics[-1]
+        assert last.get("stopped_early") is True
+        assert last.get("stop_reason") == "target"

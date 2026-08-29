@@ -1,0 +1,290 @@
+"""Twin Delayed Deep Deterministic Policy Gradient (TD3) in MLX.
+
+Tracks 12 diagnostic metrics per log interval:
+  eval_mean_return, eval_mean_length, q1_loss, q2_loss, actor_loss,
+  twin_q_diff, mean_q1_value, target_q_mean, exploration_noise_std,
+  clipped_target_noise_norm, actor_grad_norm, critic_grad_norm,
+  sps_total, sps_rollout, sps_update.
+"""
+
+from typing import Tuple
+
+import mlx.core as mx
+import mlx.nn as nn
+import mlx.optimizers as optim
+from dataclasses import replace
+
+from ..common import (
+    EarlyStopper,
+    FPSTracker,
+    MetricsLogger,
+    ReplayBuffer,
+    clip_grad_norm,
+    grad_norm,
+    soft_update,
+)
+from ..config import TD3Config
+from ..envs import PendulumEnv
+
+
+class TD3Actor(nn.Module):
+    def __init__(self, obs_dim: int, act_dim: int, hidden_dim: int = 64, max_action: float = 2.0):
+        super().__init__()
+        self.fc1 = nn.Linear(obs_dim, hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, hidden_dim)
+        self.out = nn.Linear(hidden_dim, act_dim)
+        self.max_action = max_action
+
+    def __call__(self, x: mx.array) -> mx.array:
+        h = nn.relu(self.fc1(x))
+        h = nn.relu(self.fc2(h))
+        return self.max_action * mx.tanh(self.out(h))
+
+
+class TD3Critic(nn.Module):
+    def __init__(self, obs_dim: int, act_dim: int, hidden_dim: int = 64):
+        super().__init__()
+        self.q1_1 = nn.Linear(obs_dim + act_dim, hidden_dim)
+        self.q1_2 = nn.Linear(hidden_dim, hidden_dim)
+        self.q1_out = nn.Linear(hidden_dim, 1)
+
+        self.q2_1 = nn.Linear(obs_dim + act_dim, hidden_dim)
+        self.q2_2 = nn.Linear(hidden_dim, hidden_dim)
+        self.q2_out = nn.Linear(hidden_dim, 1)
+
+    def __call__(self, obs: mx.array, act: mx.array) -> Tuple[mx.array, mx.array]:
+        xu = mx.concatenate([obs, act], axis=-1)
+
+        h1 = nn.relu(self.q1_1(xu))
+        h1 = nn.relu(self.q1_2(h1))
+        q1 = self.q1_out(h1)
+
+        h2 = nn.relu(self.q2_1(xu))
+        h2 = nn.relu(self.q2_2(h2))
+        q2 = self.q2_out(h2)
+        return q1, q2
+
+
+def td3_critic_loss(
+    critic, target_critic, target_actor, o, a, r, no, d,
+    gamma=0.99, policy_noise=0.2, noise_clip=0.5, max_action=2.0,
+):
+    noise = mx.clip(mx.random.normal(a.shape) * policy_noise, -noise_clip, noise_clip)
+    next_action = mx.clip(target_actor(no) + noise, -max_action, max_action)
+
+    q1_target, q2_target = target_critic(no, next_action)
+    min_q_target = mx.minimum(q1_target, q2_target)
+    target_q = r + gamma * (1.0 - d) * min_q_target
+
+    q1, q2 = critic(o, a)
+    return 0.5 * (((q1 - target_q) ** 2) + ((q2 - target_q) ** 2)).mean()
+
+
+def td3_actor_loss(actor, critic, o):
+    q1, _ = critic(o, actor(o))
+    return -q1.mean()
+
+
+def _td3_critic_metrics(
+    critic, target_critic, target_actor, o, a, r, no, d,
+    gamma, policy_noise, noise_clip, max_action,
+):
+    """Forward pass for Q-loss breakdown, twin Q diff, Q-value stats, noise norm."""
+    noise = mx.clip(mx.random.normal(a.shape) * policy_noise, -noise_clip, noise_clip)
+    next_action = mx.clip(target_actor(no) + noise, -max_action, max_action)
+
+    q1_t, q2_t = target_critic(no, next_action)
+    min_q_t = mx.minimum(q1_t, q2_t)
+    target_q = r + gamma * (1.0 - d) * min_q_t
+
+    q1, q2 = critic(o, a)
+    q1_loss = ((q1 - target_q) ** 2).mean()
+    q2_loss = ((q2 - target_q) ** 2).mean()
+    twin_diff = mx.abs(q1 - q2).mean()
+    noise_norm = mx.abs(noise).mean()
+
+    return {
+        "q1_loss": float(q1_loss.item()),
+        "q2_loss": float(q2_loss.item()),
+        "twin_q_diff": float(twin_diff.item()),
+        "mean_q1_value": float(q1.mean().item()),
+        "target_q_mean": float(target_q.mean().item()),
+        "clipped_target_noise_norm": float(noise_norm.item()),
+    }
+
+
+def _td3_actor_metrics(actor, critic, o):
+    """Forward pass for actor loss."""
+    q1, _ = critic(o, actor(o))
+    loss = -q1.mean()
+    return {"actor_loss": float(loss.item())}
+
+
+def _eval_td3(actor, env, n_episodes: int) -> tuple[float, float]:
+    """Deterministic eval: raw actor output, no exploration noise."""
+    returns, lengths = [], []
+    for _ in range(n_episodes):
+        obs, state = env.reset()
+        ep_return, ep_length = 0.0, 0
+        done = False
+        while not done:
+            action = actor(obs[None, :])[0]
+            obs, state, reward, terminated, truncated = env.step(state, action)
+            done = terminated or truncated
+            ep_return += reward
+            ep_length += 1
+        returns.append(ep_return)
+        lengths.append(ep_length)
+    return sum(returns) / len(returns), sum(lengths) / len(lengths)
+
+
+def train_td3(config: TD3Config | None = None, **overrides) -> tuple:
+    """Train a TD3 agent on Pendulum.
+
+    Returns
+    -------
+    (actor, metrics_history)
+        ``metrics_history`` is a list of per-log-interval metric dicts.
+    """
+    if config is None:
+        config = TD3Config()
+    if overrides:
+        config = replace(config, **overrides)
+
+    if config.seed is not None:
+        mx.random.seed(config.seed)
+
+    env = PendulumEnv(max_steps=config.max_steps)
+    eval_env = PendulumEnv(max_steps=config.max_steps)
+    buffer = ReplayBuffer(obs_dim=config.obs_dim, act_dim=config.act_dim, capacity=config.capacity)
+
+    actor = TD3Actor(
+        obs_dim=config.obs_dim, act_dim=config.act_dim,
+        hidden_dim=config.hidden_dim, max_action=config.max_action,
+    )
+    target_actor = TD3Actor(
+        obs_dim=config.obs_dim, act_dim=config.act_dim,
+        hidden_dim=config.hidden_dim, max_action=config.max_action,
+    )
+    target_actor.update(actor.parameters())
+
+    critic = TD3Critic(obs_dim=config.obs_dim, act_dim=config.act_dim, hidden_dim=config.hidden_dim)
+    target_critic = TD3Critic(obs_dim=config.obs_dim, act_dim=config.act_dim, hidden_dim=config.hidden_dim)
+    target_critic.update(critic.parameters())
+
+    actor_opt = optim.Adam(learning_rate=config.learning_rate)
+    critic_opt = optim.Adam(learning_rate=config.learning_rate)
+
+    c_grad_fn = nn.value_and_grad(critic, td3_critic_loss)
+    a_grad_fn = nn.value_and_grad(actor, td3_actor_loss)
+
+    fps = FPSTracker()
+    logger = MetricsLogger(config.log_path)
+    stopper = EarlyStopper(config.target_return, config.patience, config.min_delta)
+
+    obs, state = env.reset()
+    ep_reward = 0.0
+
+    for step in range(1, config.total_steps + 1):
+        # --- Rollout ---
+        fps.begin("rollout")
+        if step < config.warmup_steps:
+            action = mx.random.uniform(low=-config.max_action, high=config.max_action, shape=(config.act_dim,))
+        else:
+            action = mx.clip(
+                actor(obs[None, :])[0] + mx.random.normal((config.act_dim,)) * config.exploration_noise,
+                -config.max_action, config.max_action,
+            )
+
+        next_obs, next_state, reward, terminated, truncated = env.step(state, action)
+        # Store terminated (not truncated) for correct bootstrapping.
+        buffer.add(obs, action, reward, next_obs, terminated)
+        if terminated or truncated:
+            obs, state = env.reset()
+        else:
+            obs, state = next_obs, next_state
+        ep_reward += reward
+        fps.end("rollout", 1)
+
+        # --- Update ---
+        if buffer.size >= config.batch_size:
+            fps.begin("update")
+            o, a, r, no, d = buffer.sample(config.batch_size)
+
+            # 1. Critic update
+            c_loss, c_grads = c_grad_fn(
+                critic, target_critic, target_actor, o, a, r, no, d,
+                config.gamma, config.policy_noise, config.noise_clip, config.max_action,
+            )
+            c_grads, _ = clip_grad_norm(c_grads, config.max_grad_norm_critic)
+            critic_opt.update(critic, c_grads)
+
+            # 2. Delayed actor + target update
+            if step % config.policy_delay == 0:
+                a_loss, a_grads = a_grad_fn(actor, critic, o)
+                a_grads, _ = clip_grad_norm(a_grads, config.max_grad_norm_actor)
+                actor_opt.update(actor, a_grads)
+
+                soft_update(target_critic, critic, tau=config.tau)
+                soft_update(target_actor, actor, tau=config.tau)
+
+            mx.eval(actor.parameters(), critic.parameters(), target_critic.parameters())
+            fps.end("update", 1)
+
+        # --- Logging ---
+        if step % config.log_interval == 0 or step == 1:
+            metrics = {"step": step}
+
+            if buffer.size >= config.batch_size:
+                cm = _td3_critic_metrics(
+                    critic, target_critic, target_actor, o, a, r, no, d,
+                    config.gamma, config.policy_noise, config.noise_clip, config.max_action,
+                )
+                am = _td3_actor_metrics(actor, critic, o)
+                metrics.update(cm)
+                metrics.update(am)
+
+                # Grad norms
+                _, raw_c_grads = c_grad_fn(
+                    critic, target_critic, target_actor, o, a, r, no, d,
+                    config.gamma, config.policy_noise, config.noise_clip, config.max_action,
+                )
+                metrics["critic_grad_norm"] = float(grad_norm(raw_c_grads).item())
+
+                if step % config.policy_delay == 0:
+                    _, raw_a_grads = a_grad_fn(actor, critic, o)
+                    metrics["actor_grad_norm"] = float(grad_norm(raw_a_grads).item())
+
+            metrics["exploration_noise_std"] = config.exploration_noise
+
+            # Eval
+            do_eval = step % config.eval_interval == 0 or step == 1
+            if do_eval:
+                eval_ret, eval_len = _eval_td3(actor, eval_env, config.eval_episodes)
+                metrics["eval_mean_return"] = eval_ret
+                metrics["eval_mean_length"] = eval_len
+
+            # SPS
+            metrics.update(fps.metrics())
+
+            # Early stopping
+            if do_eval and "eval_mean_return" in metrics:
+                should_stop = stopper.update(metrics["eval_mean_return"])
+                if should_stop:
+                    metrics["stopped_early"] = True
+                    metrics["stop_reason"] = stopper.stop_reason
+                    logger.log(metrics)
+                    print(f"[TD3 Step {step:05d}] Early stopping: {stopper.stop_reason}"
+                          f" (eval_return={metrics['eval_mean_return']:.1f})")
+                    break
+
+            logger.log(metrics)
+            print(f"[TD3 Step {step:05d}] Last Episode Reward: {ep_reward:.2f}"
+                  f" Eval: {metrics.get('eval_mean_return', 0):.1f}")
+            ep_reward = 0.0
+    else:
+        # Loop completed without early stop
+        pass
+
+    logger.close()
+    return actor, logger.history

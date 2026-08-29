@@ -1,0 +1,114 @@
+# Reinforcement Learning Suite — Default Configuration
+#
+# All hyperparameters for PPO, SAC, and TD3 are defined here.
+# Override any field by editing this file or by passing a partial dict to
+# RLConfig.from_dict({"ppo": {"epochs": 500}}).
+
+ppo:
+  # Training
+  epochs: 200
+  steps_per_epoch: 512
+  sgd_epochs: 4              # SGD passes per rollout buffer
+  learning_rate: 0.003
+  clip_eps: 0.2              # PPO clipping epsilon
+  gamma: 0.99
+  gae_lambda: 0.95
+  obs_dim: 4
+  num_actions: 2
+  hidden_dim: 64
+  seed: null
+
+  # LR schedule: "constant", "linear", or "cosine"
+  lr_schedule: constant
+
+  # Gradient clipping (0 = no clipping)
+  max_grad_norm: 0.5
+
+  # Evaluation
+  eval_interval: 10          # eval every N epochs
+  eval_episodes: 5
+  max_steps: 500             # CartPole episode horizon
+
+  # Early stopping (target OR plateau; null = disabled)
+  target_return: null
+  patience: 3                # consecutive evals meeting condition
+  min_delta: 1.0             # min improvement to reset plateau counter
+
+  # Logging
+  log_path: null             # JSONL metrics log path
+
+sac:
+  # Training
+  total_steps: 10000
+  batch_size: 64
+  alpha: 0.2                 # initial alpha (used if learnable_alpha=false)
+  learning_rate: 0.001
+  gamma: 0.99
+  tau: 0.005                 # Polyak averaging coefficient
+  capacity: 50000            # replay buffer capacity
+  obs_dim: 3
+  act_dim: 1
+  hidden_dim: 64
+  max_action: 2.0
+  warmup_steps: 1000         # random exploration before policy kicks in
+  log_interval: 2000
+  seed: null
+
+  # Learnable entropy temperature
+  learnable_alpha: true
+  alpha_lr: 0.0003
+  target_entropy: null       # defaults to -act_dim
+
+  # Gradient clipping (0 = no clipping)
+  max_grad_norm_actor: 1.0
+  max_grad_norm_critic: 1.0
+
+  # Evaluation
+  eval_interval: 1000        # eval every N env steps
+  eval_episodes: 5
+  max_steps: 200             # Pendulum episode horizon
+
+  # Early stopping (target OR plateau; null = disabled)
+  target_return: null
+  patience: 3
+  min_delta: 1.0
+
+  # Logging
+  log_path: null
+
+td3:
+  # Training
+  total_steps: 10000
+  batch_size: 64
+  policy_delay: 2            # actor + target update frequency
+  learning_rate: 0.001
+  gamma: 0.99
+  tau: 0.005
+  capacity: 50000
+  obs_dim: 3
+  act_dim: 1
+  hidden_dim: 64
+  max_action: 2.0
+  warmup_steps: 1000
+  policy_noise: 0.2          # target policy smoothing noise
+  noise_clip: 0.5            # clamp for policy noise
+  exploration_noise: 0.1    # Gaussian noise added during exploration
+  log_interval: 2000
+  seed: null
+
+  # Gradient clipping (0 = no clipping)
+  max_grad_norm_actor: 1.0
+  max_grad_norm_critic: 1.0
+
+  # Evaluation
+  eval_interval: 1000        # eval every N env steps
+  eval_episodes: 5
+  max_steps: 200             # Pendulum episode horizon
+
+  # Early stopping (target OR plateau; null = disabled)
+  target_return: null
+  patience: 3
+  min_delta: 1.0
+
+  # Logging
+  log_path: null
