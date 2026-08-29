@@ -22,7 +22,7 @@ from ..common import (
     sub_grad_norm,
 )
 from ..config import PPOConfig
-from ..envs import CartPoleEnv
+from ..envs import CartPoleEnv, CartPoleVectorEnv
 
 
 class ActorCritic(nn.Module):
@@ -58,6 +58,49 @@ def compute_gae(rewards, values, dones, trunc_values, gamma=0.99, gae_lambda=0.9
 
     adv_array = mx.array(advantages)
     returns = adv_array + mx.array(values[:-1])
+    adv_mean = float(adv_array.mean().item())
+    adv_std = float(adv_array.std().item())
+    adv_array = (adv_array - adv_array.mean()) / (adv_array.std() + 1e-8)
+    return returns, adv_array, adv_mean, adv_std
+
+
+def compute_gae_vectorized(
+    rewards, values, dones, truncated, trunc_values,
+    gamma=0.99, gae_lambda=0.95,
+):
+    """Vectorized GAE for ``(T, N)`` rollout tensors.
+
+    Parameters
+    ----------
+    rewards : ``(T, N)`` float
+    values : ``(T+1, N)`` float — last row is the bootstrap value per env
+    dones : ``(T, N)`` bool — terminated mask (zeros bootstrap)
+    truncated : ``(T, N)`` bool — truncation mask (use trunc_values, not values[t+1])
+    trunc_values : ``(T, N)`` float — V(s_truncated) per env per step
+
+    Returns
+    -------
+    returns : ``(T, N)`` float — raw returns (advantage + value)
+    advantages : ``(T, N)`` float — normalized advantages
+    adv_mean : float
+    adv_std : float
+    """
+    T, N = rewards.shape
+    gae = mx.zeros((N,))
+    advantages = []
+    for t in reversed(range(T)):
+        # Per-env next_value: use trunc_values if truncated (not terminated),
+        # else values[t+1]. The truncation bootstrap fix (P0 #3) preserved:
+        # truncated envs bootstrap with V(s_truncated), not V(s_0 of next ep).
+        not_terminated = 1.0 - dones[t]
+        use_trunc = (truncated[t] > 0.5) & (dones[t] < 0.5)
+        next_value = mx.where(use_trunc, trunc_values[t], values[t + 1])
+        delta = rewards[t] + gamma * next_value * not_terminated - values[t]
+        gae = delta + gamma * gae_lambda * not_terminated * gae
+        advantages.insert(0, gae)
+
+    adv_array = mx.stack(advantages)  # (T, N)
+    returns = adv_array + values[:-1]
     adv_mean = float(adv_array.mean().item())
     adv_std = float(adv_array.std().item())
     adv_array = (adv_array - adv_array.mean()) / (adv_array.std() + 1e-8)
@@ -313,6 +356,192 @@ def train_ppo(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic
             print(f"[PPO Epoch {epoch + 1:03d}] Avg Return: {avg_ret:.2f}{ev_str}")
     else:
         # Loop completed without early stop
+        pass
+
+    logger.close()
+    return model, logger.history
+
+
+def train_ppo_vectorized(config: PPOConfig | None = None, **overrides) -> tuple[ActorCritic, list[dict]]:
+    """Train PPO with vectorized environments.
+
+    Uses :class:`CartPoleVectorEnv` with ``config.n_envs`` parallel envs.
+    Collects ``steps_per_epoch`` total steps per epoch (not per env), so
+    the rollout loop runs ``steps_per_epoch // n_envs`` iterations.
+
+    Preserves all P0/P1 fixes:
+    - GAE truncation bootstrap with V(s_truncated) (P0 #3)
+    - Pre-clip grad norms from first SGD epoch (P0 #1)
+    - Pre-update diagnostic metrics (P1 #6)
+    - mx.eval at rollout boundary (P0 #4)
+    - Entropy bonus with correct softmax axis (P1 #5)
+
+    Returns
+    -------
+    (model, metrics_history)
+    """
+    if config is None:
+        config = PPOConfig()
+    if overrides:
+        config = replace(config, **overrides)
+
+    assert config.n_envs > 0, "n_envs must be > 0"
+    n_envs = config.n_envs
+    n_steps = config.steps_per_epoch // n_envs  # env iterations per epoch
+    assert n_steps > 0, f"steps_per_epoch ({config.steps_per_epoch}) must be >= n_envs ({n_envs})"
+
+    if config.seed is not None:
+        mx.random.seed(config.seed)
+
+    env = CartPoleVectorEnv(n_envs=n_envs, max_steps=config.max_steps)
+    eval_env = CartPoleEnv(max_steps=config.max_steps)  # eval stays scalar for simplicity
+    model = ActorCritic(
+        obs_dim=config.obs_dim, num_actions=config.num_actions, hidden_dim=config.hidden_dim
+    )
+    optimizer = optim.Adam(learning_rate=config.learning_rate)
+
+    loss_and_grad_fn = nn.value_and_grad(model, ppo_loss)
+    fps = FPSTracker()
+    logger = MetricsLogger(config.log_path)
+    stopper = EarlyStopper(
+        config.target_return, config.target_patience, config.plateau_patience, config.min_delta
+    )
+
+    for epoch in range(config.epochs):
+        # --- LR schedule ---
+        current_lr = _lr_schedule(
+            config.learning_rate, epoch, config.epochs, config.lr_schedule
+        )
+        optimizer.learning_rate = current_lr
+
+        # --- Rollout (vectorized) ---
+        # Collect (n_steps, n_envs, ...) tensors
+        obs_buf = mx.zeros((n_steps, n_envs, config.obs_dim))
+        act_buf = mx.zeros((n_steps, n_envs), dtype=mx.int32)
+        rew_buf = mx.zeros((n_steps, n_envs))
+        val_buf = mx.zeros((n_steps, n_envs))
+        done_buf = mx.zeros((n_steps, n_envs))  # terminated only
+        logp_buf = mx.zeros((n_steps, n_envs))
+        trunc_buf = mx.zeros((n_steps, n_envs))  # truncated only
+        trunc_val_buf = mx.zeros((n_steps, n_envs))
+
+        obs = env.reset()  # (n_envs, obs_dim)
+        ep_returns = []
+
+        fps.begin("rollout")
+        for t in range(n_steps):
+            # Policy inference on all envs at once: (n_envs, obs_dim) -> (n_envs,)
+            logits, value = model(obs)  # logits: (n_envs, num_actions), value: (n_envs,)
+            log_probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+            # Sample actions per env
+            actions = mx.random.categorical(logits)  # (n_envs,)
+            action_log_probs = log_probs[mx.arange(n_envs), actions]
+
+            # Env step (vectorized) — returns pre_reset_state for V(s_truncated)
+            next_obs, reward, terminated, truncated, pre_reset_state = env.step(obs, actions)
+            # P0 #4: force eval at rollout boundary
+            mx.eval(next_obs, reward, terminated, truncated, pre_reset_state)
+
+            done = terminated | truncated
+
+            # Store transitions
+            obs_buf[t] = obs
+            act_buf[t] = actions
+            rew_buf[t] = reward
+            val_buf[t] = value
+            done_buf[t] = terminated.astype(mx.float32)  # terminated only for GAE
+            logp_buf[t] = action_log_probs
+            trunc_buf[t] = (truncated & ~terminated).astype(mx.float32)
+
+            # P0 #3: For truncated (not terminated) envs, bootstrap GAE with
+            # V(s_truncated). The env returns pre_reset_state = s_truncated
+            # for truncated envs (before auto-reset). Compute V on it.
+            _, pre_reset_val = model(pre_reset_state)
+            trunc_val_buf[t] = pre_reset_val
+
+            obs = next_obs
+
+        fps.end("rollout", config.steps_per_epoch, model.parameters(), obs)
+
+        # Bootstrap last value: V(obs) for envs that didn't terminate
+        _, last_val = model(obs[None, :]) if n_envs == 1 else model(obs)
+        if n_envs == 1:
+            last_val = last_val.squeeze(0)
+
+        # Build values tensor: (n_steps, n_envs) + last_val -> (n_steps+1, n_envs)
+        val_buf_full = mx.concatenate([val_buf, last_val[None, :]], axis=0)
+
+        # Compute GAE (vectorized)
+        returns, advantages, adv_mean, adv_std = compute_gae_vectorized(
+            rew_buf, val_buf_full, done_buf, trunc_buf, trunc_val_buf,
+            config.gamma, config.gae_lambda,
+        )
+
+        # Flatten (n_steps, n_envs, ...) -> (n_steps * n_envs, ...)
+        obs_flat = obs_buf.reshape(-1, config.obs_dim)
+        act_flat = act_buf.reshape(-1)
+        logp_flat = logp_buf.reshape(-1)
+        returns_flat = returns.reshape(-1)
+        adv_flat = advantages.reshape(-1)
+
+        # --- Metrics (pre-update) --- (P1 #6)
+        metrics = _compute_ppo_metrics(
+            model, obs_flat, act_flat, logp_flat, returns_flat, adv_flat, config.clip_eps
+        )
+
+        # --- SGD updates ---
+        fps.begin("update")
+        actor_grad_norm = 0.0
+        critic_grad_norm = 0.0
+        for sgd_epoch in range(config.sgd_epochs):
+            loss, grads = loss_and_grad_fn(
+                model, obs_flat, act_flat, logp_flat, returns_flat, adv_flat,
+                config.clip_eps, config.ent_coef,
+            )
+            # P0 #1: capture pre-clip grad norms from first SGD pass
+            if sgd_epoch == 0:
+                actor_grad_norm = float(sub_grad_norm(grads, "actor").item())
+                critic_grad_norm = float(sub_grad_norm(grads, "critic").item())
+            grads, _ = clip_grad_norm(grads, config.max_grad_norm)
+            optimizer.update(model, grads)
+            mx.eval(model.parameters(), optimizer.state)
+        fps.end("update", config.sgd_epochs)
+
+        metrics["actor_grad_norm"] = actor_grad_norm
+        metrics["critic_grad_norm"] = critic_grad_norm
+        metrics["advantage_mean"] = adv_mean
+        metrics["advantage_std"] = adv_std
+        metrics["learning_rate"] = current_lr
+
+        # --- Eval ---
+        do_eval = (epoch + 1) % config.eval_interval == 0 or epoch == 0
+        if do_eval:
+            eval_return, eval_length = _eval_ppo(model, eval_env, config.eval_episodes)
+            metrics["eval_mean_return"] = eval_return
+            metrics["eval_mean_length"] = eval_length
+
+        # --- SPS ---
+        metrics.update(fps.metrics())
+        metrics["epoch"] = epoch + 1
+
+        # --- Early stopping ---
+        if do_eval and "eval_mean_return" in metrics:
+            should_stop = stopper.update(metrics["eval_mean_return"])
+            if should_stop:
+                metrics["stopped_early"] = True
+                metrics["stop_reason"] = stopper.stop_reason
+                logger.log(metrics)
+                print(f"[PPO Epoch {epoch + 1:03d}] Early stopping: {stopper.stop_reason}"
+                      f" (eval_return={metrics['eval_mean_return']:.1f})")
+                break
+
+        logger.log(metrics)
+
+        if (epoch + 1) % 20 == 0 or epoch == 0:
+            ev_str = f" Eval: {metrics.get('eval_mean_return', 0):.1f}"
+            print(f"[PPO Epoch {epoch + 1:03d}]{ev_str}")
+    else:
         pass
 
     logger.close()

@@ -42,6 +42,7 @@ class PPOConfig:
     num_actions: int = 2
     hidden_dim: int = 64
     seed: Optional[int] = None
+    n_envs: int = 1  # 1 = scalar env (backward compat); >1 = vectorized
 
     # LR schedule: "constant", "linear", or "cosine"
     lr_schedule: str = "constant"

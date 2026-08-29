@@ -18,10 +18,13 @@ import pytest
 from bot_natured_ml.reinforcement import (
     ActorCritic,
     CartPoleEnv,
+    CartPoleVectorEnv,
+    compute_gae_vectorized,
     EarlyStopper,
     FPSTracker,
     MetricsLogger,
     PendulumEnv,
+    PendulumVectorEnv,
     PPOConfig,
     ReplayBuffer,
     RLConfig,
@@ -37,6 +40,7 @@ from bot_natured_ml.reinforcement import (
     soft_update,
     sub_grad_norm,
     train_ppo,
+    train_ppo_vectorized,
     train_sac,
     train_td3,
 )
@@ -142,6 +146,260 @@ class TestPendulumEnv:
         _, _, _, terminated, truncated = env.step(state, mx.array([0.0]))
         assert truncated is True
         assert terminated is False  # Pendulum never terminates naturally
+
+
+# ------------------------------------------------------------------------------
+# Vectorized environments
+# ------------------------------------------------------------------------------
+
+class TestCartPoleVectorEnv:
+    @pytest.mark.parametrize("n_envs", [1, 2, 8, 64])
+    def test_reset_shape(self, n_envs):
+        env = CartPoleVectorEnv(n_envs=n_envs)
+        state = env.reset()
+        assert state.shape == (n_envs, 4)
+        assert state.dtype == mx.float32
+
+    @pytest.mark.parametrize("n_envs", [1, 2, 8, 64])
+    def test_step_shapes(self, n_envs):
+        env = CartPoleVectorEnv(n_envs=n_envs)
+        state = env.reset()
+        action = mx.zeros((n_envs,), dtype=mx.int32)
+        next_state, reward, terminated, truncated, pre_reset = env.step(state, action)
+        assert next_state.shape == (n_envs, 4)
+        assert reward.shape == (n_envs,)
+        assert terminated.shape == (n_envs,)
+        assert truncated.shape == (n_envs,)
+        assert pre_reset.shape == (n_envs, 4)
+
+    def test_n1_matches_scalar_physics(self):
+        """At n_envs=1, the vectorized physics must match the scalar env."""
+        mx.random.seed(42)
+        scalar = CartPoleEnv()
+        s_state = scalar.reset()
+
+        mx.random.seed(42)
+        vec = CartPoleVectorEnv(n_envs=1)
+        v_state = vec.reset()
+
+        # Same initial state
+        mx.eval(s_state, v_state)
+        assert mx.allclose(s_state, v_state[0]).item()
+
+        # Step with same action
+        for a in [0, 1, 1, 0, 1]:
+            s_next, s_reward, s_term, s_trunc = scalar.step(s_state, a)
+            v_next, v_reward, v_term, v_trunc, _ = vec.step(
+                v_state, mx.array([a])
+            )
+            mx.eval(s_next, v_next, s_reward, v_reward, v_term, v_trunc)
+            assert mx.allclose(s_next, v_next[0]).item(), \
+                f"State mismatch at action {a}"
+            assert abs(s_reward - float(v_reward[0].item())) < 1e-6
+            assert bool(s_term) == bool(v_term[0].item())
+            assert bool(s_trunc) == bool(v_trunc[0].item())
+            s_state = s_next
+            v_state = v_next
+
+    def test_no_cross_env_contamination(self):
+        """One env terminating must not affect another env's state."""
+        env = CartPoleVectorEnv(n_envs=2, max_steps=500)
+        state = env.reset()
+        # Force env 0 into a terminating state (pole past threshold)
+        state = mx.array([
+            [0.0, 0.0, env.theta_threshold_radians + 0.1, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ])
+        action = mx.array([1, 1])
+        next_state, reward, terminated, truncated, pre_reset = env.step(state, action)
+        mx.eval(next_state, reward, terminated, truncated, pre_reset)
+        # Env 0 terminated, env 1 did not
+        assert bool(terminated[0].item()) is True
+        assert bool(terminated[1].item()) is False
+        # Env 0 was auto-reset (state should be near zero, not past threshold)
+        assert abs(float(next_state[0, 2].item())) < 0.1, \
+            "Env 0 should have been reset"
+        # Env 1 state should be a normal step from upright (not reset)
+        assert abs(float(next_state[1, 2].item())) < 0.1, \
+            "Env 1 should have normal physics step"
+
+    def test_per_env_truncation_independence(self):
+        """Env 0 truncating at max_steps must not reset env 1's step count."""
+        env = CartPoleVectorEnv(n_envs=2, max_steps=3)
+        state = env.reset()
+        action = mx.array([1, 1])
+        # Step 1, 2: neither truncates
+        for i in range(2):
+            state, _, term, trunc, _ = env.step(state, action)
+            mx.eval(state, term, trunc)
+            assert not bool(trunc[0].item())
+            assert not bool(trunc[1].item())
+        # Step 3: both should truncate (both started at same time)
+        state, _, term, trunc, _ = env.step(state, action)
+        mx.eval(trunc)
+        assert bool(trunc[0].item())
+        assert bool(trunc[1].item())
+
+        # After reset, env 0 gets a different action sequence to desync
+        # Now manually advance only env 1 by giving env 0 a terminating state
+        # so it resets and its step count goes to 0, while env 1 continues
+        state = mx.array([
+            [0.0, 0.0, env.theta_threshold_radians + 0.1, 0.0],  # will terminate
+            [0.0, 0.0, 0.0, 0.0],  # normal
+        ])
+        # Step: env 0 terminates and resets (step_count -> 0), env 1 steps (step_count -> 1)
+        state, _, term, trunc, _ = env.step(state, action)
+        mx.eval(term, trunc)
+        assert bool(term[0].item()) is True  # env 0 terminated
+        assert bool(trunc[1].item()) is False  # env 1 not truncated (step_count=1)
+
+        # Step again: env 0 at step_count=1, env 1 at step_count=2
+        state, _, term, trunc, _ = env.step(state, action)
+        mx.eval(trunc)
+        assert not bool(trunc[0].item())  # env 0 step_count=1
+        assert not bool(trunc[1].item())  # env 1 step_count=2
+
+        # Step again: env 0 at step_count=2, env 1 at step_count=3 -> truncates
+        state, _, term, trunc, _ = env.step(state, action)
+        mx.eval(trunc)
+        assert not bool(trunc[0].item())  # env 0 step_count=2
+        assert bool(trunc[1].item())  # env 1 step_count=3 -> truncate
+
+    def test_reward_correctness(self):
+        """Reward is 1.0 for alive, 0.0 for terminated."""
+        env = CartPoleVectorEnv(n_envs=2)
+        state = mx.array([
+            [0.0, 0.0, 0.0, 0.0],  # alive
+            [0.0, 0.0, env.theta_threshold_radians + 0.1, 0.0],  # terminated
+        ])
+        action = mx.array([1, 1])
+        _, reward, terminated, _, _ = env.step(state, action)
+        mx.eval(reward, terminated)
+        assert abs(float(reward[0].item()) - 1.0) < 1e-6
+        assert abs(float(reward[1].item()) - 0.0) < 1e-6
+
+
+class TestPendulumVectorEnv:
+    @pytest.mark.parametrize("n_envs", [1, 2, 8, 64])
+    def test_reset_shapes(self, n_envs):
+        env = PendulumVectorEnv(n_envs=n_envs)
+        obs, state = env.reset()
+        assert obs.shape == (n_envs, 3)
+        assert state.shape == (n_envs, 2)
+
+    @pytest.mark.parametrize("n_envs", [1, 2, 8, 64])
+    def test_step_shapes(self, n_envs):
+        env = PendulumVectorEnv(n_envs=n_envs)
+        obs, state = env.reset()
+        action = mx.zeros((n_envs, 1))
+        next_obs, next_state, reward, terminated, truncated, pre_reset = env.step(
+            state, action
+        )
+        assert next_obs.shape == (n_envs, 3)
+        assert next_state.shape == (n_envs, 2)
+        assert reward.shape == (n_envs,)
+        assert terminated.shape == (n_envs,)
+        assert truncated.shape == (n_envs,)
+        assert pre_reset.shape == (n_envs, 2)
+
+    def test_n1_matches_scalar_physics(self):
+        """At n_envs=1, the vectorized physics must match the scalar env."""
+        mx.random.seed(42)
+        scalar = PendulumEnv()
+        s_obs, s_state = scalar.reset()
+
+        mx.random.seed(42)
+        vec = PendulumVectorEnv(n_envs=1)
+        v_obs, v_state = vec.reset()
+
+        mx.eval(s_obs, v_obs, s_state, v_state)
+        assert mx.allclose(s_obs, v_obs[0]).item()
+        assert mx.allclose(s_state, v_state[0]).item()
+
+        for _ in range(5):
+            a = mx.array([0.5])
+            s_nobs, s_nstate, s_reward, s_term, s_trunc = scalar.step(
+                s_state, a
+            )
+            v_nobs, v_nstate, v_reward, v_term, v_trunc, _ = vec.step(
+                v_state, mx.array([[0.5]])
+            )
+            mx.eval(s_nobs, v_nobs, s_nstate, v_nstate,
+                    s_reward, v_reward, s_term, v_term, s_trunc, v_trunc)
+            assert mx.allclose(s_nobs, v_nobs[0]).item()
+            assert mx.allclose(s_nstate, v_nstate[0]).item()
+            assert abs(s_reward - float(v_reward[0].item())) < 1e-5
+            assert bool(s_term) == bool(v_term[0].item())
+            assert bool(s_trunc) == bool(v_trunc[0].item())
+            s_state = s_nstate
+            v_state = v_nstate
+
+    def test_obs_is_cos_sin_thdot(self):
+        """cos²+sin² = 1 for all envs."""
+        env = PendulumVectorEnv(n_envs=8)
+        obs, _ = env.reset()
+        mx.eval(obs)
+        cos_sq_sin_sq = obs[:, 0] ** 2 + obs[:, 1] ** 2
+        for i in range(8):
+            assert abs(float(cos_sq_sin_sq[i].item()) - 1.0) < 1e-5
+
+    def test_never_terminates(self):
+        """Pendulum never terminates, only truncates."""
+        env = PendulumVectorEnv(n_envs=4, max_steps=3)
+        obs, state = env.reset()
+        action = mx.zeros((4, 1))
+        for _ in range(3):
+            _, state, _, term, trunc, _ = env.step(state, action)
+            mx.eval(term, trunc)
+            for i in range(4):
+                assert bool(term[i].item()) is False
+
+    def test_per_env_truncation_independence(self):
+        """Truncation timing is per-env, not global."""
+        env = PendulumVectorEnv(n_envs=2, max_steps=3)
+        obs, state = env.reset()
+        action = mx.zeros((2, 1))
+        # 2 steps: neither truncates
+        for _ in range(2):
+            _, state, _, _, trunc, _ = env.step(state, action)
+            mx.eval(trunc)
+            assert not bool(trunc[0].item())
+            assert not bool(trunc[1].item())
+        # Step 3: both truncate (same start time)
+        _, state, _, _, trunc, _ = env.step(state, action)
+        mx.eval(trunc)
+        assert bool(trunc[0].item())
+        assert bool(trunc[1].item())
+        # After auto-reset, both at step_count=0. Step 2 more times.
+        for _ in range(2):
+            _, state, _, _, trunc, _ = env.step(state, action)
+            mx.eval(trunc)
+            assert not bool(trunc[0].item())
+            assert not bool(trunc[1].item())
+        # Step 3: both truncate again
+        _, state, _, _, trunc, _ = env.step(state, action)
+        mx.eval(trunc)
+        assert bool(trunc[0].item())
+        assert bool(trunc[1].item())
+
+    def test_no_cross_env_contamination(self):
+        """One env truncating must not affect another's state."""
+        env = PendulumVectorEnv(n_envs=2, max_steps=2)
+        obs, state = env.reset()
+        action = mx.zeros((2, 1))
+        # Step 1
+        _, state, _, _, _, _ = env.step(state, action)
+        # Step 2: both truncate and auto-reset
+        _, next_state, _, _, trunc, _ = env.step(state, action)
+        mx.eval(next_state, trunc)
+        assert bool(trunc[0].item())
+        assert bool(trunc[1].item())
+        # Both should have reset states (th in [-pi, pi], thdot in [-1, 1])
+        for i in range(2):
+            th = float(next_state[i, 0].item())
+            thdot = float(next_state[i, 1].item())
+            assert -3.15 <= th <= 3.15
+            assert -1.0 <= thdot <= 1.0
 
 
 # ------------------------------------------------------------------------------
@@ -974,3 +1232,174 @@ class TestSacTanhLogProb:
             mx.eval(stable)
             val = float(stable.item())
             assert math.isfinite(val), f"Stable correction not finite at x_t={x_t_val}: {val}"
+
+
+# ------------------------------------------------------------------------------
+# Vectorized GAE (P0 #3 preserved in vectorized rollout)
+# ------------------------------------------------------------------------------
+
+class TestGaeVectorized:
+    def test_truncated_env_uses_trunc_value(self):
+        """A truncated env bootstraps with V(s_truncated), not V(s_{t+1})."""
+        # 1 step, 1 env, truncated
+        rewards = mx.array([[1.0]])
+        values = mx.array([[0.0], [99.0]])  # val_buf[1] = V(s_0_new) = wrong
+        dones = mx.array([[0.0]])  # not terminated
+        truncated = mx.array([[1.0]])  # truncated
+        trunc_values = mx.array([[10.0]])  # V(s_truncated)
+
+        returns, _, _, _ = compute_gae_vectorized(
+            rewards, values, dones, truncated, trunc_values,
+            gamma=0.99, gae_lambda=0.95,
+        )
+        # delta = 1.0 + 0.99 * 10.0 - 0.0 = 10.9; returns = 10.9 + 0.0
+        assert abs(float(returns[0, 0].item()) - 10.9) < 1e-4
+
+    def test_non_truncated_uses_next_value(self):
+        """A non-truncated, non-terminated env uses val_buf[t+1]."""
+        rewards = mx.array([[1.0]])
+        values = mx.array([[0.0], [5.0]])
+        dones = mx.array([[0.0]])
+        truncated = mx.array([[0.0]])
+        trunc_values = mx.array([[0.0]])  # not used
+
+        returns, _, _, _ = compute_gae_vectorized(
+            rewards, values, dones, truncated, trunc_values,
+            gamma=0.99, gae_lambda=0.95,
+        )
+        # delta = 1.0 + 0.99 * 5.0 - 0.0 = 5.95
+        assert abs(float(returns[0, 0].item()) - 5.95) < 1e-4
+
+    def test_terminated_zeros_bootstrap(self):
+        """A terminated env zeros the bootstrap."""
+        rewards = mx.array([[1.0]])
+        values = mx.array([[0.0], [5.0]])
+        dones = mx.array([[1.0]])  # terminated
+        truncated = mx.array([[0.0]])
+        trunc_values = mx.array([[0.0]])
+
+        returns, _, _, _ = compute_gae_vectorized(
+            rewards, values, dones, truncated, trunc_values,
+            gamma=0.99, gae_lambda=0.95,
+        )
+        # delta = 1.0 + 0.99 * 5.0 * 0 - 0.0 = 1.0
+        assert abs(float(returns[0, 0].item()) - 1.0) < 1e-4
+
+    def test_per_env_independence(self):
+        """Env 0 truncated (uses trunc_value), env 1 alive (uses val_buf[t+1])."""
+        rewards = mx.array([[1.0, 1.0]])
+        values = mx.array([[0.0, 0.0], [99.0, 5.0]])  # env0: wrong, env1: correct
+        dones = mx.array([[0.0, 0.0]])
+        truncated = mx.array([[1.0, 0.0]])  # env0 truncated, env1 not
+        trunc_values = mx.array([[10.0, 0.0]])  # env0: V(s_trunc), env1: unused
+
+        returns, _, _, _ = compute_gae_vectorized(
+            rewards, values, dones, truncated, trunc_values,
+            gamma=0.99, gae_lambda=0.95,
+        )
+        # env0: delta = 1.0 + 0.99 * 10.0 - 0.0 = 10.9
+        # env1: delta = 1.0 + 0.99 * 5.0 - 0.0 = 5.95
+        assert abs(float(returns[0, 0].item()) - 10.9) < 1e-4
+        assert abs(float(returns[0, 1].item()) - 5.95) < 1e-4
+
+    def test_recursion_propagates_across_steps(self):
+        """GAE recursion propagates backward across T steps per env."""
+        # 2 steps, 1 env. Step 1 truncates, step 0 is alive.
+        rewards = mx.array([[1.0], [1.0]])
+        values = mx.array([[0.0], [0.0], [99.0]])  # val_buf[2] = wrong for trunc
+        dones = mx.array([[0.0], [0.0]])
+        truncated = mx.array([[0.0], [1.0]])  # step 1 truncated
+        trunc_values = mx.array([[0.0], [10.0]])  # step 1: V(s_trunc)
+
+        returns, _, _, _ = compute_gae_vectorized(
+            rewards, values, dones, truncated, trunc_values,
+            gamma=0.99, gae_lambda=0.95,
+        )
+        # Step 1 (t=1, truncated): next_value = trunc_values[1] = 10.0
+        #   delta_1 = 1.0 + 0.99 * 10.0 - 0.0 = 10.9
+        #   gae_1 = 10.9; returns[1] = 10.9 + 0.0
+        # Step 0 (t=0, alive): next_value = values[1] = 0.0
+        #   delta_0 = 1.0 + 0.99 * 0.0 - 0.0 = 1.0
+        #   gae_0 = 1.0 + 0.99 * 0.95 * 10.9; returns[0] = gae_0 + 0.0
+        assert abs(float(returns[1, 0].item()) - 10.9) < 1e-4
+        expected_gae_0 = 1.0 + 0.99 * 0.95 * 10.9
+        assert abs(float(returns[0, 0].item()) - expected_gae_0) < 1e-4
+
+    def test_n1_matches_scalar_gae(self):
+        """Vectorized GAE at N=1 matches scalar GAE for same inputs."""
+        from bot_natured_ml.reinforcement.algos.ppo import compute_gae
+
+        # 3 steps with mixed truncation
+        rewards_s = [1.0, 1.0, 1.0]
+        values_s = [0.0, 0.0, 0.0, 99.0]
+        dones_s = [False, False, False]
+        trunc_values_s = [None, None, 10.0]
+
+        returns_s, _, _, _ = compute_gae(
+            rewards_s, values_s, dones_s, trunc_values_s,
+            gamma=0.99, gae_lambda=0.95,
+        )
+
+        # Same inputs as vectorized (N=1)
+        rewards_v = mx.array([[1.0], [1.0], [1.0]])
+        values_v = mx.array([[0.0], [0.0], [0.0], [99.0]])
+        dones_v = mx.array([[0.0], [0.0], [0.0]])
+        truncated_v = mx.array([[0.0], [0.0], [1.0]])
+        trunc_values_v = mx.array([[0.0], [0.0], [10.0]])
+
+        returns_v, _, _, _ = compute_gae_vectorized(
+            rewards_v, values_v, dones_v, truncated_v, trunc_values_v,
+            gamma=0.99, gae_lambda=0.95,
+        )
+
+        for t in range(3):
+            assert abs(float(returns_s[t].item()) - float(returns_v[t, 0].item())) < 1e-4, \
+                f"GAE mismatch at step {t}: scalar={float(returns_s[t].item())}, vec={float(returns_v[t, 0].item())}"
+
+
+# ------------------------------------------------------------------------------
+# Vectorized PPO smoke tests
+# ------------------------------------------------------------------------------
+
+class TestPpoVectorized:
+    @pytest.mark.parametrize("n_envs", [1, 2, 8, 64])
+    def test_smoke_runs_and_produces_finite_metrics(self, n_envs):
+        """Vectorized PPO runs to completion with finite metrics at various N."""
+        steps_per_epoch = max(64, n_envs * 8)
+        model, metrics = train_ppo_vectorized(
+            epochs=2, steps_per_epoch=steps_per_epoch, n_envs=n_envs,
+            sgd_epochs=2, eval_interval=2, eval_episodes=2, seed=0,
+        )
+        assert len(metrics) == 2
+        m = metrics[0]
+        # All key metrics must be finite
+        for k in ["policy_loss", "value_loss", "policy_entropy",
+                  "actor_grad_norm", "critic_grad_norm"]:
+            assert math.isfinite(m[k]), f"NaN/Inf in {k} at n_envs={n_envs}"
+        # Entropy should be near ln(2) for a fresh model
+        assert m["policy_entropy"] > 0.5, \
+            f"Entropy too low at n_envs={n_envs}: {m['policy_entropy']}"
+
+    def test_preserves_truncation_bootstrap(self):
+        """Vectorized PPO with truncation (max_steps=8) must produce finite
+        advantages and not collapse. This verifies P0 #3 survives vectorization."""
+        model, metrics = train_ppo_vectorized(
+            epochs=3, steps_per_epoch=64, n_envs=8, max_steps=8,
+            sgd_epochs=2, eval_interval=10, eval_episodes=2, seed=0,
+        )
+        for m in metrics:
+            assert math.isfinite(m["advantage_mean"])
+            assert math.isfinite(m["advantage_std"])
+            assert m["advantage_std"] > 0  # not collapsed
+
+    def test_early_stopping_works(self):
+        """Early stopping triggers with a very low target."""
+        model, metrics = train_ppo_vectorized(
+            epochs=100, steps_per_epoch=64, n_envs=8,
+            eval_interval=1, eval_episodes=1,
+            target_return=-1000.0, target_patience=1, min_delta=0.1,
+            seed=0,
+        )
+        assert len(metrics) < 100
+        assert metrics[-1].get("stopped_early") is True
+        assert metrics[-1].get("stop_reason") == "target"

@@ -21,14 +21,16 @@ from .common import (
     sub_grad_norm,
 )
 from .config import PPOConfig, RLConfig, SACConfig, TD3Config
-from .envs import CartPoleEnv, PendulumEnv
+from .envs import CartPoleEnv, CartPoleVectorEnv, PendulumEnv, PendulumVectorEnv
 from .algos import (
     ActorCritic,
+    compute_gae_vectorized,
     SACActor,
     SACCritic,
     TD3Actor,
     TD3Critic,
     train_ppo,
+    train_ppo_vectorized,
     train_sac,
     train_td3,
 )
@@ -52,14 +54,18 @@ __all__ = [
     "RLConfig",
     # Envs
     "CartPoleEnv",
+    "CartPoleVectorEnv",
     "PendulumEnv",
+    "PendulumVectorEnv",
     # Algos
     "ActorCritic",
+    "compute_gae_vectorized",
     "SACActor",
     "SACCritic",
     "TD3Actor",
     "TD3Critic",
     "train_ppo",
+    "train_ppo_vectorized",
     "train_sac",
     "train_td3",
     "run_benchmarks",
