@@ -16,11 +16,15 @@ import mlx.nn as nn
 # ==============================================================================
 
 class ReplayBuffer:
-    """Replay buffer backed by Python lists of MLX arrays.
+    """Replay buffer backed by preallocated contiguous MLX arrays.
 
-    MLX arrays are immutable, so we store transitions in plain Python lists and
-    only materialize batched MLX arrays on ``sample``. This keeps the hot loop
-    allocation-light while remaining fully MLX-native on the GPU side.
+    All five fields (obs, actions, rewards, next_obs, dones) are stored as
+    ``(capacity, dim)`` or ``(capacity,)`` MLX arrays. Writing uses MLX slice
+    assignment; sampling uses MLX fancy indexing — no Python list traversal,
+    no ``.tolist()`` CPU sync, no ``mx.stack`` reassembly.
+
+    Ring-buffer wraparound in ``add_batch`` splits across the end and beginning
+    of the buffer with at most two slice assignments per field.
     """
 
     def __init__(self, obs_dim: int, act_dim: int, capacity: int = 100_000):
@@ -30,11 +34,11 @@ class ReplayBuffer:
         self.ptr = 0
         self.size = 0
 
-        self.obs: list = [None] * capacity
-        self.next_obs: list = [None] * capacity
-        self.actions: list = [None] * capacity
-        self.rewards: list = [None] * capacity
-        self.dones: list = [None] * capacity
+        self.obs = mx.zeros((capacity, obs_dim))
+        self.next_obs = mx.zeros((capacity, obs_dim))
+        self.actions = mx.zeros((capacity, act_dim))
+        self.rewards = mx.zeros((capacity,))
+        self.dones = mx.zeros((capacity,))
 
     def add(self, obs: mx.array, action: mx.array, reward: float, next_obs: mx.array, done: bool):
         idx = self.ptr
@@ -66,32 +70,44 @@ class ReplayBuffer:
         done : ``(N,)`` bool/float — terminated only (not truncated)
 
         Handles ring-buffer wraparound: if ``ptr + N > capacity``, the write
-        splits across the end and beginning of the buffer.
+        splits across the end and beginning of the buffer with two slice
+        assignments per field.
         """
         n = obs.shape[0]
-        reward_list = reward.tolist() if isinstance(reward, mx.array) else list(reward)
-        done_list = done.tolist() if isinstance(done, mx.array) else list(done)
+        done_f = done.astype(mx.float32) if isinstance(done, mx.array) else mx.array(done, dtype=mx.float32)
 
-        for i in range(n):
-            idx = (self.ptr + i) % self.capacity
-            self.obs[idx] = obs[i]
-            self.actions[idx] = action[i]
-            self.rewards[idx] = float(reward_list[i])
-            self.next_obs[idx] = next_obs[i]
-            self.dones[idx] = float(done_list[i])
+        if self.ptr + n <= self.capacity:
+            # Single contiguous write
+            self.obs[self.ptr:self.ptr + n] = obs
+            self.actions[self.ptr:self.ptr + n] = action
+            self.next_obs[self.ptr:self.ptr + n] = next_obs
+            self.rewards[self.ptr:self.ptr + n] = reward
+            self.dones[self.ptr:self.ptr + n] = done_f
+        else:
+            # Split across the end and beginning
+            first_n = self.capacity - self.ptr
+            second_n = n - first_n
+            self.obs[self.ptr:] = obs[:first_n]
+            self.obs[:second_n] = obs[first_n:]
+            self.actions[self.ptr:] = action[:first_n]
+            self.actions[:second_n] = action[first_n:]
+            self.next_obs[self.ptr:] = next_obs[:first_n]
+            self.next_obs[:second_n] = next_obs[first_n:]
+            self.rewards[self.ptr:] = reward[:first_n]
+            self.rewards[:second_n] = reward[first_n:]
+            self.dones[self.ptr:] = done_f[:first_n]
+            self.dones[:second_n] = done_f[first_n:]
 
         self.ptr = (self.ptr + n) % self.capacity
         self.size = min(self.size + n, self.capacity)
 
     def sample(self, batch_size: int) -> Tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
         indices = mx.random.randint(0, self.size, shape=(batch_size,))
-        idx_list = indices.tolist()
-
-        obs = mx.stack([self.obs[i] for i in idx_list])
-        actions = mx.stack([self.actions[i] for i in idx_list])
-        rewards = mx.array([[self.rewards[i]] for i in idx_list])
-        next_obs = mx.stack([self.next_obs[i] for i in idx_list])
-        dones = mx.array([[self.dones[i]] for i in idx_list])
+        obs = self.obs[indices]
+        actions = self.actions[indices]
+        rewards = self.rewards[indices][:, None]
+        next_obs = self.next_obs[indices]
+        dones = self.dones[indices][:, None]
         return obs, actions, rewards, next_obs, dones
 
 

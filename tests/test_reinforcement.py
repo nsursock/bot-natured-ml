@@ -458,8 +458,8 @@ class TestReplayBufferAddBatch:
         for i in range(5):
             assert mx.allclose(buf_b.obs[i], buf_s.obs[i]).item()
             assert mx.allclose(buf_b.actions[i], buf_s.actions[i]).item()
-            assert buf_b.rewards[i] == buf_s.rewards[i]
-            assert buf_b.dones[i] == buf_s.dones[i]
+            assert float(buf_b.rewards[i]) == float(buf_s.rewards[i])
+            assert float(buf_b.dones[i]) == float(buf_s.dones[i])
 
     @pytest.mark.parametrize("n_envs", [1, 2, 8, 64])
     def test_size_after_batch(self, n_envs):
@@ -496,8 +496,49 @@ class TestReplayBufferAddBatch:
         assert mx.allclose(buf.obs[0], mx.array([102.0, 0.0])).item()  # wrapped
         assert mx.allclose(buf.obs[1], mx.array([103.0, 0.0])).item()  # wrapped
         assert mx.allclose(buf.obs[2], mx.array([104.0, 0.0])).item()  # wrapped
-        assert buf.dones[9] == 1.0  # done=True at index 9
-        assert buf.dones[8] == 0.0
+        assert float(buf.dones[9]) == 1.0  # done=True at index 9
+        assert float(buf.dones[8]) == 0.0
+
+    def test_wraparound_exact_boundary(self):
+        """add_batch where ptr + N == capacity (no split needed, at edge)."""
+        cap = 10
+        buf = ReplayBuffer(obs_dim=2, act_dim=1, capacity=cap)
+        # Fill 6 slots
+        for i in range(6):
+            buf.add(mx.array([float(i), 0.0]), mx.array([float(i)]), float(i), mx.array([float(i), 0.0]), False)
+        # add_batch of 4 — ptr=6, 6+4=10 == capacity, no split
+        obs = mx.array([[100.0, 0.0], [101.0, 0.0], [102.0, 0.0], [103.0, 0.0]])
+        act = mx.array([[100.0], [101.0], [102.0], [103.0]])
+        rew = mx.array([100.0, 101.0, 102.0, 103.0])
+        nobs = mx.array([[200.0, 0.0], [201.0, 0.0], [202.0, 0.0], [203.0, 0.0]])
+        done = mx.array([False, True, False, True])
+        buf.add_batch(obs, act, rew, nobs, done)
+        assert buf.size == cap
+        assert buf.ptr == 0  # 6+4=10, 10%10=0
+        assert mx.allclose(buf.obs[6], mx.array([100.0, 0.0])).item()
+        assert mx.allclose(buf.obs[9], mx.array([103.0, 0.0])).item()
+        assert float(buf.dones[7]) == 1.0
+        assert float(buf.dones[6]) == 0.0
+
+    def test_wraparound_by_one(self):
+        """add_batch wrapping by exactly 1 element (ptr=cap-1, N=2)."""
+        cap = 10
+        buf = ReplayBuffer(obs_dim=2, act_dim=1, capacity=cap)
+        for i in range(9):
+            buf.add(mx.array([float(i), 0.0]), mx.array([float(i)]), float(i), mx.array([float(i), 0.0]), False)
+        # ptr=9, add 2: slot 9 and slot 0 (wrap by 1)
+        obs = mx.array([[100.0, 0.0], [101.0, 0.0]])
+        act = mx.array([[100.0], [101.0]])
+        rew = mx.array([100.0, 101.0])
+        nobs = mx.array([[200.0, 0.0], [201.0, 0.0]])
+        done = mx.array([True, False])
+        buf.add_batch(obs, act, rew, nobs, done)
+        assert buf.size == cap
+        assert buf.ptr == 1  # 9+2=11, 11%10=1
+        assert mx.allclose(buf.obs[9], mx.array([100.0, 0.0])).item()
+        assert mx.allclose(buf.obs[0], mx.array([101.0, 0.0])).item()
+        assert float(buf.dones[9]) == 1.0
+        assert float(buf.dones[0]) == 0.0
 
     def test_batch_then_sample_matches_iterative(self):
         """Sampling after add_batch returns same data as after iterative add."""
@@ -523,8 +564,8 @@ class TestReplayBufferAddBatch:
         for i in range(n):
             assert mx.allclose(buf_b.obs[i], buf_s.obs[i]).item()
             assert mx.allclose(buf_b.actions[i], buf_s.actions[i]).item()
-            assert abs(buf_b.rewards[i] - buf_s.rewards[i]) < 1e-6
-            assert abs(buf_b.dones[i] - buf_s.dones[i]) < 1e-6
+            assert abs(float(buf_b.rewards[i]) - float(buf_s.rewards[i])) < 1e-6
+            assert abs(float(buf_b.dones[i]) - float(buf_s.dones[i])) < 1e-6
 
 
 # ------------------------------------------------------------------------------
